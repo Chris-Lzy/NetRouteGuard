@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,6 +63,38 @@ fn default_extra_args() -> String {
 pub struct AppConfig {
     pub rules: Vec<DomainRule>,
     pub apps: Vec<AppEntry>,
+    #[serde(default = "default_true")]
+    pub auto_sync_rules: bool,
+    #[serde(default)]
+    pub dark_mode: bool,
+    #[serde(default = "default_true")]
+    pub auto_restart_app: bool,
+    #[serde(default = "default_true")]
+    pub auto_direct_cn_apps: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedProxy {
+    pub host: String,
+    pub port: u16,
+    pub label: String,
+    pub latency_ms: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct BackupInfo {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub timestamp: u64,
+    pub time_display: String,
+    pub label: String,
+    pub proxy_enable: bool,
+    pub proxy_server: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -80,6 +112,7 @@ pub struct BackupSnapshot {
     pub wininet: WinInetProxy,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DiagResult {
     pub host: String,
@@ -94,30 +127,47 @@ pub struct DiagResult {
     pub direct_ok: bool,
     pub direct_ms: Option<f64>,
     pub direct_msg: String,
-    pub ping_ok: bool,
-    pub ping_ms: Option<u32>,
+    pub tcp_ok: bool,
+    pub tcp_ms: Option<f64>,
+    pub tcp_port: u16,
     pub region_label: String,
+    pub detect_basis: String,
+    pub bypassed_fake_ip: bool,
     pub recommended_mode: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct AutoGeoResult {
+    pub pattern: String,
     pub host: String,
     pub resolved_ip: String,
-    pub ping_ok: bool,
-    pub ping_ms: Option<u32>,
+    pub tcp_ok: bool,
+    pub tcp_ms: Option<f64>,
+    pub tcp_port: u16,
     pub region_label: String,
+    pub detect_basis: String,
     pub recommended_mode: String, // "direct" | "proxy"
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TcpConnInfo {
     pub process: String,
     pub pid: u32,
     pub local: String,
     pub remote: String,
+    pub dest_ip: String,
+    pub dest_port: u16,
+    pub dest_region: String, // "中国大陆" | "海外/非大陆" | "内网/局域网" | "经本机代理" | "本机内部"
     pub state: String,
     pub route: String, // "走代理" | "直连" | "本地回环"
+}
+
+#[derive(Debug, Clone)]
+pub struct AppRecommendation {
+    pub mode: Option<&'static str>,
+    pub short_label: String,
+    pub reason: String,
 }
 
 pub fn base_dir() -> PathBuf {
@@ -139,6 +189,7 @@ pub fn launcher_dir() -> PathBuf {
     base_dir().join("launchers")
 }
 
+#[allow(dead_code)]
 pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
@@ -257,6 +308,10 @@ pub fn load_config() -> AppConfig {
             note: "示例：内网/NAS 直连".to_string(),
         }],
         apps: vec![],
+        auto_sync_rules: true,
+        dark_mode: false,
+        auto_restart_app: true,
+        auto_direct_cn_apps: true,
     };
     let _ = save_config(&default_cfg);
     default_cfg
@@ -514,35 +569,285 @@ pub fn is_china_mainland_ip(ip: IpAddr) -> bool {
     val >= start && val <= end
 }
 
-pub fn ping_host(target: &str) -> (bool, Option<u32>) {
-    let out = Command::new("ping")
-        .args(["-n", "1", "-w", "1000", target])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let Ok(o) = out else {
-        return (false, None);
-    };
-    let ok = o.status.success();
-    let text = String::from_utf8_lossy(&o.stdout);
-    let mut ms = None;
-    for token in text.split_whitespace() {
-        let lower = token.to_lowercase();
-        if lower.contains("ms") {
-            let digits: String = lower
-                .trim_start_matches("time=")
-                .trim_start_matches("time<")
-                .trim_start_matches("时间=")
-                .trim_start_matches("时间<")
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(v) = digits.parse::<u32>() {
-                ms = Some(v);
-                break;
+pub fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+pub fn is_lan_pattern(pattern: &str) -> bool {
+    let p = pattern.trim().to_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if matches!(p.as_str(), "localhost" | "<local>" | "127.0.0.1" | "::1")
+        || p.ends_with(".local")
+        || p.ends_with(".lan")
+        || p.ends_with(".internal")
+        || p.ends_with(".home.arpa")
+        || p.starts_with("127.")
+        || p.starts_with("10.")
+        || p.starts_with("192.168.")
+    {
+        return true;
+    }
+    if let Some(rest) = p.strip_prefix("172.") {
+        if let Some((second, _)) = rest.split_once('.') {
+            if let Ok(num) = second.parse::<u8>() {
+                if (16..=31).contains(&num) {
+                    return true;
+                }
             }
         }
     }
-    (ok, ms)
+    if let Ok(ip) = p.parse::<IpAddr>() {
+        return is_private_or_loopback_ip(ip);
+    }
+    false
+}
+
+pub fn is_cn_tld(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_lowercase();
+    h == "cn"
+        || h.ends_with(".cn")
+        || h.ends_with(".xn--fiqs8s") // .中国
+        || h.ends_with(".xn--55qx5d") // .公司
+        || h.ends_with(".xn--io0a7i") // .网络
+        || h.ends_with(".中国")
+        || h.ends_with(".公司")
+        || h.ends_with(".网络")
+}
+
+pub fn normalize_probe_host(pattern: &str) -> String {
+    let raw = pattern.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let (mut host, _) = extract_host_port(raw);
+    while let Some(stripped) = host.strip_prefix("*.") {
+        host = stripped.to_string();
+    }
+    if let Some(stripped) = host.strip_prefix('.') {
+        host = stripped.to_string();
+    }
+    host.trim_matches('*').trim().to_string()
+}
+
+pub fn build_dns_a_query(host: &str, tx_id: u16) -> Option<Vec<u8>> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0); // Root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Some(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while pos < buf.len() {
+        steps += 1;
+        if steps > 128 {
+            return None;
+        }
+        let len = buf[pos];
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= buf.len() {
+                return None;
+            }
+            return Some(pos + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        pos = pos.checked_add(1 + len as usize)?;
+    }
+    None
+}
+
+pub fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if buf.len() < 12 {
+        return out;
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    if tx_id != expected_tx_id {
+        return out;
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return out;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            return out;
+        };
+        if next + 4 > buf.len() {
+            return out;
+        }
+        pos = next + 4;
+    }
+
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            break;
+        };
+        if next + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlength = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlength;
+        if rdata_end > buf.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlength == 4 {
+            let ip = Ipv4Addr::new(
+                buf[rdata_start],
+                buf[rdata_start + 1],
+                buf[rdata_start + 2],
+                buf[rdata_start + 3],
+            );
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        pos = rdata_end;
+    }
+    out
+}
+
+fn udp_dns_query_a(host: &str, dns_server: &str, timeout_ms: u64) -> Vec<Ipv4Addr> {
+    let tx_id: u16 = 0x5247 ^ (host.len() as u16);
+    let Some(query) = build_dns_a_query(host, tx_id) else {
+        return Vec::new();
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let timeout = Some(Duration::from_millis(timeout_ms));
+    let _ = sock.set_read_timeout(timeout);
+    let _ = sock.set_write_timeout(timeout);
+    if sock.send_to(&query, dns_server).is_err() {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 512];
+    let Ok((n, _)) = sock.recv_from(&mut buf) else {
+        return Vec::new();
+    };
+    parse_dns_a_response(&buf[..n], tx_id)
+}
+
+pub fn resolve_real_ipv4s(host: &str) -> (Vec<String>, bool, String) {
+    let mut sys_ips = Vec::new();
+    let mut dns_error = String::new();
+    let mut saw_fake_ip = false;
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return (vec![ip.to_string()], is_fake_ip(ip), String::new());
+    }
+
+    match format!("{host}:443").to_socket_addrs() {
+        Ok(iter) => {
+            let mut seen = HashSet::new();
+            for sa in iter {
+                let ip = sa.ip();
+                if is_private_or_loopback_ip(ip) {
+                    let s = ip.to_string();
+                    if seen.insert(s.clone()) {
+                        sys_ips.push(s);
+                    }
+                } else if is_fake_ip(ip) {
+                    saw_fake_ip = true;
+                } else {
+                    let s = ip.to_string();
+                    if seen.insert(s.clone()) {
+                        sys_ips.push(s);
+                    }
+                }
+            }
+        }
+        Err(e) => dns_error = e.to_string(),
+    }
+
+    let has_real_v4 = sys_ips
+        .iter()
+        .any(|s| s.parse::<Ipv4Addr>().is_ok());
+
+    if has_real_v4 && !saw_fake_ip {
+        return (sys_ips, false, String::new());
+    }
+
+    // Fallback or Anti-Fake-IP lookup via public domestic UDP DNS (AliDNS / DNSPod)
+    let mut direct_v4s = udp_dns_query_a(host, "223.5.5.5:53", 700);
+    if direct_v4s.is_empty() {
+        direct_v4s = udp_dns_query_a(host, "119.29.29.29:53", 700);
+    }
+    if direct_v4s.is_empty() && !host.starts_with("www.") && host.matches('.').count() == 1 {
+        let www = format!("www.{host}");
+        direct_v4s = udp_dns_query_a(&www, "223.5.5.5:53", 700);
+        if direct_v4s.is_empty() {
+            direct_v4s = udp_dns_query_a(&www, "119.29.29.29:53", 700);
+        }
+    }
+
+    if !direct_v4s.is_empty() {
+        let list: Vec<String> = direct_v4s
+            .into_iter()
+            .filter(|ip| !is_fake_ip(IpAddr::V4(*ip)))
+            .map(|ip| ip.to_string())
+            .collect();
+        if !list.is_empty() {
+            return (list, saw_fake_ip, String::new());
+        }
+    }
+
+    (sys_ips, saw_fake_ip, dns_error)
+}
+
+pub fn tcping_target(target_ip_or_host: &str, preferred_port: u16, timeout_ms: u64) -> (bool, Option<f64>, u16) {
+    let first_port = if preferred_port == 0 { 443 } else { preferred_port };
+    let (ok, ms, _) = tcp_probe(target_ip_or_host, first_port, timeout_ms);
+    if ok {
+        return (true, ms, first_port);
+    }
+    if first_port == 443 {
+        let (ok80, ms80, _) = tcp_probe(target_ip_or_host, 80, timeout_ms);
+        if ok80 {
+            return (true, ms80, 80);
+        }
+    }
+    (false, None, first_port)
 }
 
 pub fn classify_ip_region(ip_str: &str) -> (String, String) {
@@ -558,57 +863,167 @@ pub fn classify_ip_region(ip_str: &str) -> (String, String) {
     ("未知归属".to_string(), "proxy".to_string())
 }
 
+fn classify_target_region(
+    host: &str,
+    preferred_ip: Option<&str>,
+    bypassed_fake_ip: bool,
+) -> (String, String, String) {
+    if let Some(ip_str) = preferred_ip {
+        let (label, mode) = classify_ip_region(ip_str);
+        let basis = if let Ok(ip) = ip_str.parse::<IpAddr>() {
+            if is_private_or_loopback_ip(ip) {
+                "内网 IP 段命中".to_string()
+            } else if is_china_mainland_ip(ip) {
+                if bypassed_fake_ip {
+                    "穿透 Fake-IP 查得大陆 IP".to_string()
+                } else {
+                    "离线大陆 IP 库命中".to_string()
+                }
+            } else if is_cn_tld(host) {
+                return (
+                    "中国 .cn 域名".to_string(),
+                    "direct".to_string(),
+                    "中国顶级域 .cn 规则".to_string(),
+                );
+            } else if bypassed_fake_ip {
+                "穿透 Fake-IP 查得海外 IP".to_string()
+            } else {
+                "非大陆 IP 网段".to_string()
+            }
+        } else {
+            "未知 IP 格式".to_string()
+        };
+        (label, mode, basis)
+    } else if is_cn_tld(host) {
+        (
+            "中国 .cn 域名".to_string(),
+            "direct".to_string(),
+            "中国顶级域 .cn 规则".to_string(),
+        )
+    } else {
+        (
+            "DNS 未解析 (默认建议走代理)".to_string(),
+            "proxy".to_string(),
+            "DNS 无法解析真实 IP".to_string(),
+        )
+    }
+}
+
 pub fn auto_check_ip_region(target: &str) -> AutoGeoResult {
-    let (host, port) = extract_host_port(target);
-    let mut resolved_ip = String::new();
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        resolved_ip = ip.to_string();
-    } else if let Ok(mut iter) = format!("{host}:{port}").to_socket_addrs() {
-        if let Some(sa) = iter.find(|s| s.is_ipv4()).or_else(|| iter.next()) {
-            resolved_ip = sa.ip().to_string();
-        }
+    let pattern = target.trim().to_string();
+    if is_lan_pattern(&pattern) {
+        return AutoGeoResult {
+            host: normalize_probe_host(&pattern),
+            pattern,
+            resolved_ip: "内网网段".to_string(),
+            tcp_ok: false,
+            tcp_ms: None,
+            tcp_port: 0,
+            region_label: "内网/局域网".to_string(),
+            detect_basis: "内网规则直接匹配".to_string(),
+            recommended_mode: "direct".to_string(),
+        };
     }
 
-    let ping_target = if resolved_ip.is_empty() { host.as_str() } else { resolved_ip.as_str() };
-    let (ping_ok, ping_ms) = ping_host(ping_target);
-    let (region_label, recommended_mode) = if resolved_ip.is_empty() {
-        ("DNS 解析失败 (默认建议走代理)".to_string(), "proxy".to_string())
+    let (_, parsed_port) = extract_host_port(&pattern);
+    let probe_host = normalize_probe_host(&pattern);
+    if probe_host.is_empty() {
+        return AutoGeoResult {
+            pattern,
+            host: String::new(),
+            resolved_ip: String::new(),
+            tcp_ok: false,
+            tcp_ms: None,
+            tcp_port: 0,
+            region_label: "无效域名".to_string(),
+            detect_basis: "输入格式无效".to_string(),
+            recommended_mode: "proxy".to_string(),
+        };
+    }
+
+    let (ips, bypassed_fake_ip, _) = resolve_real_ipv4s(&probe_host);
+    let preferred_ip = ips
+        .iter()
+        .find(|s| s.parse::<Ipv4Addr>().is_ok())
+        .or_else(|| ips.first())
+        .cloned()
+        .unwrap_or_default();
+
+    let (region_label, recommended_mode, detect_basis) = classify_target_region(
+        &probe_host,
+        if preferred_ip.is_empty() {
+            None
+        } else {
+            Some(preferred_ip.as_str())
+        },
+        bypassed_fake_ip,
+    );
+
+    let probe_target = if preferred_ip.is_empty() {
+        probe_host.as_str()
     } else {
-        classify_ip_region(&resolved_ip)
+        preferred_ip.as_str()
+    };
+    let port = if parsed_port == 0 { 443 } else { parsed_port };
+    let (tcp_ok, tcp_ms, tcp_port) = if preferred_ip.is_empty() {
+        (false, None, port)
+    } else {
+        tcping_target(probe_target, port, 1200)
     };
 
     AutoGeoResult {
-        host,
-        resolved_ip,
-        ping_ok,
-        ping_ms,
+        pattern,
+        host: probe_host,
+        resolved_ip: preferred_ip,
+        tcp_ok,
+        tcp_ms,
+        tcp_port,
         region_label,
+        detect_basis,
         recommended_mode,
     }
 }
 
+pub fn auto_check_batch(patterns: Vec<String>) -> Vec<AutoGeoResult> {
+    let mut results = Vec::with_capacity(patterns.len());
+    for chunk in patterns.chunks(8) {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|p| {
+                let pat = p.clone();
+                std::thread::spawn(move || auto_check_ip_region(&pat))
+            })
+            .collect();
+        for h in handles {
+            if let Ok(r) = h.join() {
+                results.push(r);
+            }
+        }
+    }
+    results
+}
+
 pub fn diagnose_target(target: &str) -> DiagResult {
     let (host, port) = extract_host_port(target);
+    let probe_host = normalize_probe_host(target);
+    let effective_host = if host.is_empty() { probe_host.clone() } else { host };
+    let effective_port = if port == 0 { 443 } else { port };
+
     let env = get_env_vars();
     let wininet = get_wininet_proxy();
 
-    let mut ips = Vec::new();
-    let mut dns_error = String::new();
-    match format!("{host}:{port}").to_socket_addrs() {
-        Ok(iter) => {
-            let mut seen = HashSet::new();
-            for sa in iter {
-                let ip = sa.ip().to_string();
-                if seen.insert(ip.clone()) {
-                    ips.push(ip);
-                }
-            }
-        }
-        Err(e) => dns_error = e.to_string(),
-    }
+    let (ips, bypassed_fake_ip, dns_error) = if is_lan_pattern(target) {
+        (vec![effective_host.clone()], false, String::new())
+    } else {
+        resolve_real_ipv4s(&effective_host)
+    };
 
-    let no_proxy_match = matches_bypass_list(&host, env.get("NO_PROXY").map(|s| s.as_str()).unwrap_or(""), ',');
-    let override_match = matches_bypass_list(&host, &wininet.proxy_override, ';');
+    let no_proxy_match = matches_bypass_list(
+        &effective_host,
+        env.get("NO_PROXY").map(|s| s.as_str()).unwrap_or(""),
+        ',',
+    );
+    let override_match = matches_bypass_list(&effective_host, &wininet.proxy_override, ';');
 
     let proxy_server = if !wininet.proxy_server.is_empty() {
         wininet.proxy_server.clone()
@@ -647,19 +1062,39 @@ pub fn diagnose_target(target: &str) -> DiagResult {
         }
     };
 
-    let (direct_ok, direct_ms, direct_msg) = tcp_probe(&host, port, 2000);
-    let (proxy_port_alive, proxy_port_ms, _) = tcp_probe(&proxy_host, proxy_port, 1000);
-    let ping_target = ips.first().map(|s| s.as_str()).unwrap_or(host.as_str());
-    let (ping_ok, ping_ms) = ping_host(ping_target);
-    let (region_label, recommended_mode) = if let Some(first_ip) = ips.first() {
-        classify_ip_region(first_ip)
+    let preferred_ip = ips
+        .iter()
+        .find(|s| s.parse::<Ipv4Addr>().is_ok())
+        .or_else(|| ips.first());
+    let probe_target = preferred_ip
+        .map(|s| s.as_str())
+        .unwrap_or(effective_host.as_str());
+
+    let (direct_ok, direct_ms, direct_msg) = tcp_probe(probe_target, effective_port, 1600);
+    let (proxy_port_alive, proxy_port_ms, _) = tcp_probe(&proxy_host, proxy_port, 800);
+    let (tcp_ok, tcp_ms, tcp_port) = if direct_ok {
+        (true, direct_ms, effective_port)
     } else {
-        ("DNS 解析失败 (建议走代理)".to_string(), "proxy".to_string())
+        tcping_target(probe_target, effective_port, 1200)
+    };
+
+    let (region_label, recommended_mode, detect_basis) = if is_lan_pattern(target) {
+        (
+            "内网/局域网".to_string(),
+            "direct".to_string(),
+            "内网规则直接匹配".to_string(),
+        )
+    } else {
+        classify_target_region(
+            &effective_host,
+            preferred_ip.map(|s| s.as_str()),
+            bypassed_fake_ip,
+        )
     };
 
     DiagResult {
-        host,
-        port,
+        host: effective_host,
+        port: effective_port,
         ips,
         dns_error,
         wininet_path,
@@ -670,9 +1105,12 @@ pub fn diagnose_target(target: &str) -> DiagResult {
         direct_ok,
         direct_ms,
         direct_msg,
-        ping_ok,
-        ping_ms,
+        tcp_ok,
+        tcp_ms,
+        tcp_port,
         region_label,
+        detect_basis,
+        bypassed_fake_ip,
         recommended_mode,
     }
 }
@@ -698,7 +1136,7 @@ fn get_process_map() -> HashMap<u32, String> {
     map
 }
 
-pub fn get_active_connections(proxy_port: u16) -> Vec<TcpConnInfo> {
+pub fn get_active_connections(proxy_host: &str, proxy_port: u16) -> Vec<TcpConnInfo> {
     let proc_map = get_process_map();
     let mut conns = Vec::new();
     let out = Command::new("netstat")
@@ -723,15 +1161,18 @@ pub fn get_active_connections(proxy_port: u16) -> Vec<TcpConnInfo> {
         };
         let proc_name = proc_map.get(&pid).cloned().unwrap_or_else(|| format!("PID:{pid}"));
 
-        let (r_host, r_port) = match remote_addr.rsplit_once(':') {
+        let (r_host_raw, r_port) = match remote_addr.rsplit_once(':') {
             Some((h, p)) => (h, p.parse::<u16>().unwrap_or(0)),
             None => (remote_addr, 0),
         };
+        let r_host = r_host_raw.trim_start_matches('[').trim_end_matches(']');
 
-        let is_loopback = matches!(r_host, "127.0.0.1" | "[::1]" | "0.0.0.0" | "[::]")
+        let is_loopback = matches!(r_host, "127.0.0.1" | "::1" | "0.0.0.0" | "::")
             || r_host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
 
-        let route = if r_port == proxy_port && is_loopback {
+        let is_proxy_host = !proxy_host.is_empty() && r_host.eq_ignore_ascii_case(proxy_host);
+
+        let route = if r_port == proxy_port && (is_loopback || is_proxy_host) {
             "走代理"
         } else if is_loopback {
             "本地回环"
@@ -739,16 +1180,402 @@ pub fn get_active_connections(proxy_port: u16) -> Vec<TcpConnInfo> {
             "直连"
         };
 
+        let dest_region = if route == "走代理" {
+            "经本机代理"
+        } else if route == "本地回环" {
+            "本机内部"
+        } else if let Ok(ip) = r_host.parse::<IpAddr>() {
+            if is_private_or_loopback_ip(ip) {
+                "内网/局域网"
+            } else if is_china_mainland_ip(ip) {
+                "中国大陆"
+            } else if is_fake_ip(ip) {
+                "经本机代理"
+            } else {
+                "海外/非大陆"
+            }
+        } else {
+            "海外/非大陆"
+        };
+
         conns.push(TcpConnInfo {
             process: proc_name,
             pid,
             local: local_addr.to_string(),
             remote: remote_addr.to_string(),
+            dest_ip: r_host.to_string(),
+            dest_port: r_port,
+            dest_region: dest_region.to_string(),
             state: state.to_string(),
             route: route.to_string(),
         });
     }
     conns
+}
+
+pub fn is_process_running(image_name: &str) -> bool {
+    let filter = format!("IMAGENAME eq {image_name}");
+    let out = Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(o) = out else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let prefix = format!("\"{}\"", image_name.to_lowercase());
+    text.lines()
+        .any(|line| line.trim().to_lowercase().starts_with(&prefix))
+}
+
+pub fn app_companion_domains(proc_name: &str) -> Vec<&'static str> {
+    let stem = proc_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_lowercase();
+    match stem.as_str() {
+        "qq" | "qqnt" | "tim" => vec!["*.qq.com", "*.gtimg.cn", "*.qpic.cn", "*.qlogo.cn"],
+        "wechat" | "wechatappex" | "weixin" => {
+            vec!["*.weixin.qq.com", "*.wx.qq.com", "*.wechat.com", "*.qpic.cn", "*.qq.com"]
+        }
+        "dingtalk" => vec!["*.dingtalk.com", "*.alicdn.com"],
+        "feishu" | "lark" => vec!["*.feishu.cn", "*.larkoffice.com", "*.byteimg.com"],
+        "baidunetdisk" => vec!["*.baidu.com", "*.baidupcs.com"],
+        "cloudmusic" => vec!["*.163.com", "*.126.net", "*.music.126.net"],
+        "qqmusic" => vec!["*.y.qq.com", "*.qq.com", "*.gtimg.cn"],
+        "wps" | "wpsoffice" => vec!["*.wps.cn", "*.wpscdn.cn"],
+        _ => Vec::new(),
+    }
+}
+
+pub fn is_proxy_client_process(proc_name: &str) -> bool {
+    let stem = proc_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_lowercase();
+    matches!(
+        stem.as_str(),
+        "clash"
+            | "clash-verge"
+            | "clash-verge-service"
+            | "mihomo"
+            | "verge-mihomo"
+            | "v2ray"
+            | "v2rayn"
+            | "xray"
+            | "sing-box"
+            | "nekobox"
+            | "nekoray"
+            | "shadowsocks"
+            | "hysteria"
+            | "flclash"
+            | "sparkle"
+    )
+}
+
+pub fn is_windows_system_process(proc_name: &str) -> bool {
+    let stem = proc_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_lowercase();
+    stem.starts_with("pid:")
+        || matches!(
+            stem.as_str(),
+            "system"
+                | "svchost"
+                | "lsass"
+                | "services"
+                | "wininit"
+                | "csrss"
+                | "smss"
+                | "dwm"
+                | "searchhost"
+                | "runtimebroker"
+                | "sihost"
+                | "taskhostw"
+                | "widgets"
+                | "widgetservice"
+                | "msedgewebview2"
+                | "smartscreen"
+                | "spoolsv"
+                | "textinputhost"
+        )
+}
+
+pub fn is_known_domestic_app(proc_name: &str) -> bool {
+    if !app_companion_domains(proc_name).is_empty() {
+        return true;
+    }
+    let stem = proc_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_lowercase();
+    matches!(
+        stem.as_str(),
+        "awesun"
+            | "sunloginclient"
+            | "todesk"
+            | "qoder cn"
+            | "qoder"
+            | "workbuddy-app"
+            | "workbuddy"
+            | "palminputservice"
+            | "sogou"
+            | "wechat"
+            | "wechatappex"
+            | "weixin"
+            | "qq"
+            | "qqnt"
+            | "tim"
+            | "dingtalk"
+            | "feishu"
+            | "lark"
+            | "baidunetdisk"
+            | "cloudmusic"
+            | "qqmusic"
+            | "bilibili"
+            | "wps"
+            | "wpsoffice"
+            | "douyin"
+            | "kugou"
+            | "kwmusic"
+            | "xunlei"
+            | "thunder"
+            | "youdao"
+            | "alibaba"
+            | "aliworkbench"
+    )
+}
+
+pub fn is_known_overseas_app(proc_name: &str) -> bool {
+    let stem = proc_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_lowercase();
+    matches!(
+        stem.as_str(),
+        "telegram"
+            | "discord"
+            | "slack"
+            | "spotify"
+            | "claude"
+            | "chatgpt"
+            | "cursor"
+            | "antigravity"
+            | "steam"
+            | "epicgameslauncher"
+            | "copilot"
+            | "obsidian"
+            | "notion"
+            | "zoom"
+            | "whatsapp"
+            | "signal"
+    )
+}
+
+pub fn recommend_app_route(
+    proc_name: &str,
+    cn_cnt: usize,
+    lan_cnt: usize,
+    overseas_cnt: usize,
+    proxy_cnt: usize,
+) -> AppRecommendation {
+    if is_proxy_client_process(proc_name) {
+        return AppRecommendation {
+            mode: None,
+            short_label: "代理软件本身".to_string(),
+            reason: "代理客户端本身无需分流，避免回环".to_string(),
+        };
+    }
+    if overseas_cnt > 0 && overseas_cnt >= cn_cnt {
+        return AppRecommendation {
+            mode: Some("proxy"),
+            short_label: "推荐走代理".to_string(),
+            reason: format!("检测到 {overseas_cnt} 条海外目的地流量"),
+        };
+    }
+    if (cn_cnt + lan_cnt) > 0 && overseas_cnt == 0 {
+        return AppRecommendation {
+            mode: Some("direct"),
+            short_label: "推荐直连".to_string(),
+            reason: "流量目的地均在中国大陆/内网，默认建议直连".to_string(),
+        };
+    }
+    if overseas_cnt > 0 && cn_cnt > overseas_cnt {
+        return AppRecommendation {
+            mode: Some("direct"),
+            short_label: "国内为主 · 建议直连".to_string(),
+            reason: format!("国内 {cn_cnt} 条 / 海外 {overseas_cnt} 条，可直连或按域名分流"),
+        };
+    }
+    if proxy_cnt > 0 && is_known_domestic_app(proc_name) {
+        return AppRecommendation {
+            mode: Some("direct"),
+            short_label: "推荐直连".to_string(),
+            reason: "国产常用应用当前走代理，建议切回直连".to_string(),
+        };
+    }
+    if proxy_cnt > 0 && is_known_overseas_app(proc_name) {
+        return AppRecommendation {
+            mode: Some("proxy"),
+            short_label: "推荐走代理".to_string(),
+            reason: "海外/国际应用，建议保持走代理".to_string(),
+        };
+    }
+    if proxy_cnt > 0 {
+        return AppRecommendation {
+            mode: None,
+            short_label: "当前经代理转发".to_string(),
+            reason: "流量正经由代理端口转发".to_string(),
+        };
+    }
+    AppRecommendation {
+        mode: None,
+        short_label: "仅本机通信".to_string(),
+        reason: "无外网连接".to_string(),
+    }
+}
+
+fn read_dns_name(buf: &[u8], start: usize) -> Option<String> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut jumps = 0usize;
+    while pos < buf.len() {
+        let len = buf[pos];
+        if len == 0 {
+            return if labels.is_empty() {
+                None
+            } else {
+                Some(labels.join("."))
+            };
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= buf.len() || jumps >= 16 {
+                return None;
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (buf[pos + 1] as usize);
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let end = pos.checked_add(1 + len as usize)?;
+        if end > buf.len() {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(&buf[pos + 1..end]).to_string());
+        pos = end;
+    }
+    None
+}
+
+fn build_dns_ptr_query(ip: Ipv4Addr, tx_id: u16) -> Option<Vec<u8>> {
+    let [a, b, c, d] = ip.octets();
+    let ptr_host = format!("{d}.{c}.{b}.{a}.in-addr.arpa");
+    let mut pkt = build_dns_a_query(&ptr_host, tx_id)?;
+    let len = pkt.len();
+    if len >= 4 {
+        pkt[len - 4..len - 2].copy_from_slice(&12u16.to_be_bytes()); // QTYPE = PTR (12)
+    }
+    Some(pkt)
+}
+
+pub fn parse_dns_ptr_response(buf: &[u8], expected_tx_id: u16) -> Option<String> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    if tx_id != expected_tx_id {
+        return None;
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let next = skip_dns_name(buf, pos)?;
+        if next + 4 > buf.len() {
+            return None;
+        }
+        pos = next + 4;
+    }
+
+    for _ in 0..ancount {
+        let next = skip_dns_name(buf, pos)?;
+        if next + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlength = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlength;
+        if rdata_end > buf.len() {
+            break;
+        }
+        if rtype == 12 && rclass == 1 {
+            if let Some(name) = read_dns_name(buf, rdata_start) {
+                return Some(name);
+            }
+        }
+        pos = rdata_end;
+    }
+    None
+}
+
+pub fn resolve_ptr_batch(ips: Vec<String>) -> HashMap<String, String> {
+    let mut handles = Vec::new();
+    for (idx, ip_str) in ips.into_iter().take(16).enumerate() {
+        handles.push(std::thread::spawn(move || {
+            let Ok(v4) = ip_str.parse::<Ipv4Addr>() else {
+                return None;
+            };
+            let tx_id: u16 = 0x7100 ^ (idx as u16);
+            let query = build_dns_ptr_query(v4, tx_id)?;
+            let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+            let to = Some(Duration::from_millis(350));
+            let _ = sock.set_read_timeout(to);
+            let _ = sock.set_write_timeout(to);
+            sock.send_to(&query, "223.5.5.5:53").ok()?;
+            let mut buf = [0u8; 512];
+            let (n, _) = sock.recv_from(&mut buf).ok()?;
+            let host = parse_dns_ptr_response(&buf[..n], tx_id)?;
+            Some((ip_str, host))
+        }));
+    }
+    let mut map = HashMap::new();
+    for h in handles {
+        if let Ok(Some((ip, host))) = h.join() {
+            map.insert(ip, host);
+        }
+    }
+    map
+}
+
+pub fn is_non_relaunchable_subprocess(proc_name: &str) -> bool {
+    let lower = proc_name.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "wechatappex.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "svchost.exe"
+            | "searchhost.exe"
+            | "runtimebroker.exe"
+            | "palminputservice.exe"
+            | "textinputhost.exe"
+    )
 }
 
 pub fn launch_app_with_mode(
@@ -766,10 +1593,15 @@ pub fn launch_app_with_mode(
 
     if kill_existing {
         let _ = Command::new("taskkill")
-            .args(["/F", "/IM", file_name])
+            .args(["/F", "/T", "/IM", file_name])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
-        std::thread::sleep(Duration::from_millis(600));
+        for _ in 0..12 {
+            if !is_process_running(file_name) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     let mut cmd = Command::new(p);
@@ -802,8 +1634,19 @@ pub fn launch_app_with_mode(
         }
         cmd.env("NO_PROXY", "*");
         cmd.env("no_proxy", "*");
+        let mut has_no_proxy_arg = false;
+        let mut has_bypass_arg = false;
         for arg in extra_args.split_whitespace() {
+            if arg.eq_ignore_ascii_case("--no-proxy-server") {
+                has_no_proxy_arg = true;
+            }
+            if arg.to_ascii_lowercase().starts_with("--proxy-bypass-list") {
+                has_bypass_arg = true;
+            }
             cmd.arg(arg);
+        }
+        if has_no_proxy_arg && !has_bypass_arg {
+            cmd.arg("--proxy-bypass-list=*");
         }
     }
 
@@ -826,7 +1669,13 @@ pub fn create_mode_shortcut(
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let is_proxy = mode == "proxy";
     let tag = if is_proxy { "代理版" } else { "直连版" };
-    let bat_path = dir.join(format!("{name}_{tag}.bat"));
+    let safe_name: String = name
+        .trim()
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let safe_name = if safe_name.is_empty() { "App".to_string() } else { safe_name };
+    let bat_path = dir.join(format!("{safe_name}_{tag}.bat"));
 
     let bat = if is_proxy {
         let srv = if proxy_server.trim().is_empty() {
@@ -865,18 +1714,20 @@ pub fn create_mode_shortcut(
     let desktop = std::env::var("USERPROFILE")
         .map(|u| PathBuf::from(u).join("Desktop"))
         .unwrap_or_else(|_| dir.clone());
-    let lnk_path = desktop.join(format!("{name} ({tag}).lnk"));
+    let lnk_path = desktop.join(format!("{safe_name} ({tag}).lnk"));
+
+    let esc = |s: &str| s.replace('\'', "''");
+    let lnk_s = esc(&lnk_path.display().to_string());
+    let bat_s = esc(&bat_path.display().to_string());
+    let exe_s = esc(exe_path);
 
     let ps = format!(
         "$W = New-Object -ComObject WScript.Shell; \
-         $S = $W.CreateShortcut('{}'); \
-         $S.TargetPath = '{}'; \
-         $S.IconLocation = '{},0'; \
+         $S = $W.CreateShortcut('{lnk_s}'); \
+         $S.TargetPath = '{bat_s}'; \
+         $S.IconLocation = '{exe_s},0'; \
          $S.WindowStyle = 7; \
-         $S.Save()",
-        lnk_path.display(),
-        bat_path.display(),
-        exe_path
+         $S.Save()"
     );
     Command::new("powershell")
         .args(["-NoProfile", "-Command", &ps])
@@ -973,4 +1824,352 @@ $seen.Values | Sort-Object @{Expression='Running';Descending=$true}, Name | ForE
         }
     }
     list
+}
+
+pub fn resolve_process_exe_path(pid: u32) -> Option<String> {
+    let ps = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $p = (Get-Process -Id {pid} -ErrorAction SilentlyContinue).Path; \
+         if ($p) {{ Write-Output $p }}"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+pub fn detect_local_proxies() -> Vec<DetectedProxy> {
+    let candidates: [(u16, &str); 9] = [
+        (7897, "Clash Verge / Mihomo"),
+        (7890, "Clash"),
+        (7891, "Clash SOCKS"),
+        (10808, "v2rayN SOCKS"),
+        (10809, "v2rayN HTTP"),
+        (1080, "通用 SOCKS"),
+        (2080, "Sing-box / NekoBox"),
+        (8080, "通用 HTTP 代理"),
+        (7892, "Mihomo 混合"),
+    ];
+
+    let handles: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, &(port, label))| {
+            let lbl = label.to_string();
+            std::thread::spawn(move || {
+                let (ok, ms, _) = tcp_probe("127.0.0.1", port, 180);
+                if ok {
+                    Some((
+                        idx,
+                        DetectedProxy {
+                            host: "127.0.0.1".to_string(),
+                            port,
+                            label: lbl,
+                            latency_ms: ms.unwrap_or(0.0),
+                        },
+                    ))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    let mut found = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.join() {
+            found.push(item);
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.latency_ms.total_cmp(&b.1.latency_ms)));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn format_beijing_time(ts_secs: u64) -> String {
+    let total = (ts_secs as i64) + 8 * 3600;
+    let days = total.div_euclid(86400);
+    let secs_of_day = total.rem_euclid(86400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+fn friendly_backup_label(file_name: &str) -> String {
+    let stem = file_name.strip_suffix(".json").unwrap_or(file_name);
+    let rest = stem
+        .strip_prefix("backup_")
+        .and_then(|s| s.split_once('_').map(|(_, lbl)| lbl))
+        .unwrap_or("");
+    match rest {
+        "manual" => "手动备份".to_string(),
+        "auto_before_sync" => "同步规则前自动备份".to_string(),
+        "before_env_save" => "修改环境变量前".to_string(),
+        "before_sysproxy_save" => "修改系统代理前".to_string(),
+        "before_clear_env" => "清空代理变量前".to_string(),
+        "" => "系统快照".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn list_backups() -> Vec<BackupInfo> {
+    let dir = backup_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(snap) = serde_json::from_str::<BackupSnapshot>(&text) {
+                list.push(BackupInfo {
+                    path,
+                    label: friendly_backup_label(&file_name),
+                    file_name,
+                    timestamp: snap.timestamp,
+                    time_display: format_beijing_time(snap.timestamp),
+                    proxy_enable: snap.wininet.proxy_enable,
+                    proxy_server: snap.wininet.proxy_server,
+                });
+            }
+        }
+    }
+    list.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    list
+}
+
+pub fn delete_backup(path: &Path) -> Result<(), String> {
+    fs::remove_file(path).map_err(|e| format!("删除备份失败: {e}"))
+}
+
+pub fn pick_exe_file() -> Option<String> {
+    let ps = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = '选择需要分流管控的应用程序'
+$dlg.Filter = '应用程序 (*.exe)|*.exe|所有文件 (*.*)|*.*'
+$dlg.Multiselect = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.FileName
+}
+"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+pub fn upsert_rule(rules: &mut Vec<DomainRule>, pattern: String, mode: String, note: String) {
+    let pat = pattern.trim().to_string();
+    if pat.is_empty() {
+        return;
+    }
+    if let Some(existing) = rules.iter_mut().find(|r| r.pattern.eq_ignore_ascii_case(&pat)) {
+        existing.mode = mode;
+        if !note.trim().is_empty() {
+            existing.note = note.trim().to_string();
+        }
+    } else {
+        rules.push(DomainRule {
+            pattern: pat,
+            mode,
+            note: note.trim().to_string(),
+        });
+    }
+}
+
+pub fn preset_rules(kind: &str) -> Vec<DomainRule> {
+    match kind {
+        "lan" => [
+            "localhost",
+            "127.0.0.1",
+            "192.168.*",
+            "10.*",
+            "172.16.*",
+            "*.local",
+            "*.lan",
+        ]
+        .into_iter()
+        .map(|p| DomainRule {
+            pattern: p.to_string(),
+            mode: "direct".to_string(),
+            note: "内网/NAS直连".to_string(),
+        })
+        .collect(),
+        "cn" => [
+            "*.baidu.com",
+            "*.qq.com",
+            "*.weixin.qq.com",
+            "*.taobao.com",
+            "*.jd.com",
+            "*.bilibili.com",
+            "*.aliyun.com",
+            "*.zhihu.com",
+            "*.163.com",
+        ]
+        .into_iter()
+        .map(|p| DomainRule {
+            pattern: p.to_string(),
+            mode: "direct".to_string(),
+            note: "常用国内网站".to_string(),
+        })
+        .collect(),
+        "global" => [
+            "github.com",
+            "*.githubusercontent.com",
+            "google.com",
+            "openai.com",
+            "youtube.com",
+        ]
+        .into_iter()
+        .map(|p| DomainRule {
+            pattern: p.to_string(),
+            mode: "proxy".to_string(),
+            note: "常用海外/开发".to_string(),
+        })
+        .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lan_and_wildcard_helpers() {
+        assert!(is_lan_pattern("localhost"));
+        assert!(is_lan_pattern("192.168.*"));
+        assert!(is_lan_pattern("10.*"));
+        assert!(is_lan_pattern("172.16.*"));
+        assert!(is_lan_pattern("172.31.*"));
+        assert!(!is_lan_pattern("172.32.*"));
+        assert!(is_lan_pattern("nas.local"));
+        assert!(!is_lan_pattern("github.com"));
+
+        assert_eq!(normalize_probe_host("*.baidu.com"), "baidu.com");
+        assert_eq!(normalize_probe_host("https://github.com/foo"), "github.com");
+        assert_eq!(normalize_probe_host(".qq.com"), "qq.com");
+    }
+
+    #[test]
+    fn test_fake_ip_and_cn_tld_and_ip_region() {
+        assert!(is_fake_ip("198.18.0.12".parse().unwrap()));
+        assert!(is_fake_ip("198.19.255.1".parse().unwrap()));
+        assert!(!is_fake_ip("223.5.5.5".parse().unwrap()));
+
+        assert!(is_cn_tld("gov.cn"));
+        assert!(is_cn_tld("www.tsinghua.edu.cn"));
+        assert!(!is_cn_tld("github.com"));
+
+        let (_, m_cn) = classify_ip_region("223.5.5.5");
+        assert_eq!(m_cn, "direct");
+        let (_, m_overseas) = classify_ip_region("8.8.8.8");
+        assert_eq!(m_overseas, "proxy");
+        let (_, m_lan) = classify_ip_region("192.168.1.1");
+        assert_eq!(m_lan, "direct");
+    }
+
+    #[test]
+    fn test_dns_packet_encode_and_parse_with_pointer() {
+        let q = build_dns_a_query("baidu.com", 0x1234).unwrap();
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        // Construct a minimal synthetic response echoing question + 1 compressed A record (220.181.38.148)
+        let mut resp = q.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[7] = 1; // ANCOUNT=1
+        resp.extend_from_slice(&[0xC0, 0x0C]); // Name pointer to offset 12
+        resp.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+        resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+        resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        resp.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+        resp.extend_from_slice(&[220, 181, 38, 148]);
+
+        let ips = parse_dns_a_response(&resp, 0x1234);
+        assert_eq!(ips, vec![Ipv4Addr::new(220, 181, 38, 148)]);
+        assert!(parse_dns_a_response(&resp, 0x9999).is_empty());
+    }
+
+    #[test]
+    fn test_companion_domains_and_subprocess_guards() {
+        let qq = app_companion_domains("QQ.exe");
+        assert!(qq.contains(&"*.qq.com"));
+        assert!(app_companion_domains("unknown_app.exe").is_empty());
+        assert!(is_non_relaunchable_subprocess("WeChatAppEx.exe"));
+        assert!(is_non_relaunchable_subprocess("PalmInputService.exe"));
+        assert!(!is_non_relaunchable_subprocess("QQ.exe"));
+    }
+
+    #[test]
+    fn test_destination_recommendation_and_ptr_parser() {
+        assert!(is_proxy_client_process("clash-verge.exe"));
+        assert!(is_proxy_client_process("verge-mihomo.exe"));
+        assert!(!is_proxy_client_process("QQ.exe"));
+
+        let rec_proxy_client = recommend_app_route("clash-verge.exe", 5, 0, 5, 0);
+        assert_eq!(rec_proxy_client.mode, None);
+
+        let rec_cn = recommend_app_route("custom.exe", 4, 1, 0, 0);
+        assert_eq!(rec_cn.mode, Some("direct"));
+
+        let rec_overseas = recommend_app_route("custom.exe", 0, 0, 3, 0);
+        assert_eq!(rec_overseas.mode, Some("proxy"));
+
+        let rec_qq_proxy = recommend_app_route("QQ.exe", 0, 0, 0, 2);
+        assert_eq!(rec_qq_proxy.mode, Some("direct"));
+
+        // Build synthetic PTR response for 1.1.1.1 -> one.one.one.one
+        let mut resp = build_dns_ptr_query(Ipv4Addr::new(1, 1, 1, 1), 0x4242).unwrap();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[7] = 1;
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&12u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&60u32.to_be_bytes());
+        let rdata = [3u8, b'o', b'n', b'e', 3, b'o', b'n', b'e', 3, b'c', b'o', b'm', 0];
+        resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&rdata);
+        assert_eq!(
+            parse_dns_ptr_response(&resp, 0x4242).as_deref(),
+            Some("one.one.com")
+        );
+    }
 }
