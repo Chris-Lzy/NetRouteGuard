@@ -2068,6 +2068,261 @@ pub fn preset_rules(kind: &str) -> Vec<DomainRule> {
     }
 }
 
+// ==================== VERSION CHECK & SELF-UPDATE ====================
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION_MANIFEST_URL: &str = "https://loncoo.com/netrouteguard/version.json";
+pub const WEBSITE_URL: &str = "https://loncoo.com";
+pub const GITHUB_URL: &str = "https://github.com/Chris-Lzy/NetRouteGuard";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteVersionInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default, rename = "sizeMB")]
+    pub size_mb: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub changelog: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub force: bool,
+}
+
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> [u64; 3] {
+        let clean = s.trim().trim_start_matches(['v', 'V']);
+        let mut parts = clean.split('.').map(|p| {
+            p.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|d| d.parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        [
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        ]
+    };
+    parse(a).cmp(&parse(b))
+}
+
+pub fn is_newer_version(remote: &str, current: &str) -> bool {
+    compare_semver(remote, current) == std::cmp::Ordering::Greater
+}
+
+pub fn open_url(url: &str) {
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn check_latest_version() -> Result<RemoteVersionInfo, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let url = format!("{VERSION_MANIFEST_URL}?ts={ts}");
+
+    let curl_out = Command::new("curl")
+        .args(["-fsSL", "--connect-timeout", "8", "--max-time", "15", &url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let json_text = match curl_out {
+        Ok(o) if o.status.success() && !o.stdout.is_empty() => {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        }
+        _ => {
+            let ps = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri '{url}'; \
+                 Write-Output $r.Content"
+            );
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("无法连接更新服务器: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "获取版本信息失败，请检查网络连接".to_string()
+                } else {
+                    format!("获取版本信息失败: {err}")
+                });
+            }
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    };
+
+    let info: RemoteVersionInfo = serde_json::from_str(&json_text)
+        .map_err(|e| format!("解析版本清单失败: {e}"))?;
+    if info.version.trim().is_empty() {
+        return Err("服务器返回的版本号为空".to_string());
+    }
+    Ok(info)
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let out = Command::new("certutil")
+        .args(["-hashfile", &path.to_string_lossy(), "SHA256"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    if let Ok(o) = out {
+        if o.status.success() {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            for line in txt.lines() {
+                let trimmed = line.trim().replace(' ', "");
+                if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Ok(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let p_esc = path.to_string_lossy().replace('\'', "''");
+    let ps = format!("(Get-FileHash -Path '{p_esc}' -Algorithm SHA256).Hash");
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("SHA256 计算失败: {e}"))?;
+    let hash = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(hash)
+    } else {
+        Err("无法校验下载文件的 SHA256".to_string())
+    }
+}
+
+pub fn download_and_apply_update(info: &RemoteVersionInfo) -> Result<String, String> {
+    if info.download_url.trim().is_empty() {
+        return Err("新版本下载地址为空".to_string());
+    }
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let temp_dir = std::env::temp_dir();
+    let safe_ver = info
+        .version
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .collect::<String>();
+    let tmp_exe = temp_dir.join(format!("NetRouteGuard_update_{safe_ver}.exe"));
+    if tmp_exe.exists() {
+        let _ = fs::remove_file(&tmp_exe);
+    }
+
+    let tmp_str = tmp_exe.to_string_lossy().to_string();
+    let curl_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            "-o",
+            &tmp_str,
+            info.download_url.trim(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let downloaded = matches!(curl_out, Ok(ref o) if o.status.success())
+        && fs::metadata(&tmp_exe).map(|m| m.len() > 100_000).unwrap_or(false);
+
+    if !downloaded {
+        let url_esc = info.download_url.trim().replace('\'', "''");
+        let dst_esc = tmp_str.replace('\'', "''");
+        let ps = format!(
+            "Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Uri '{url_esc}' -OutFile '{dst_esc}'"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("下载新版本失败: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&tmp_exe);
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("下载新版本失败: {err}"));
+        }
+    }
+
+    let meta = fs::metadata(&tmp_exe).map_err(|e| format!("读取下载文件失败: {e}"))?;
+    if meta.len() < 100_000 {
+        let _ = fs::remove_file(&tmp_exe);
+        return Err("下载的安装包异常（文件过小）".to_string());
+    }
+
+    if !info.sha256.trim().is_empty() {
+        let actual = compute_file_sha256(&tmp_exe)?;
+        if !actual.eq_ignore_ascii_case(info.sha256.trim()) {
+            let _ = fs::remove_file(&tmp_exe);
+            return Err("安装包 SHA256 校验失败，已中止更新".to_string());
+        }
+    }
+
+    let cur_str = current_exe.to_string_lossy().to_string();
+    let target_name = if !info.file_name.trim().is_empty() {
+        info.file_name.trim().to_string()
+    } else {
+        format!("NetRouteGuard_v{safe_ver}.exe")
+    };
+    let target_exe = current_exe
+        .parent()
+        .map(|p| p.join(&target_name))
+        .unwrap_or_else(|| current_exe.clone());
+    let target_str = target_exe.to_string_lossy().to_string();
+    let cleanup_old = if target_str.eq_ignore_ascii_case(&cur_str) {
+        String::new()
+    } else {
+        format!("del /F /Q \"{cur_str}\" > nul 2>&1\r\n")
+    };
+
+    let bat_path = temp_dir.join("netrouteguard_updater.bat");
+    let bat_content = format!(
+        "@echo off\r\n\
+         chcp 65001 > nul\r\n\
+         set \"SRC={tmp_str}\"\r\n\
+         set \"DST={target_str}\"\r\n\
+         for /L %%i in (1,1,15) do (\r\n\
+             ping 127.0.0.1 -n 2 > nul\r\n\
+             move /Y \"%SRC%\" \"%DST%\" > nul 2>&1\r\n\
+             if not exist \"%SRC%\" goto :LAUNCH\r\n\
+         )\r\n\
+         goto :END\r\n\
+         :LAUNCH\r\n\
+         {cleanup_old}\
+         start \"\" \"%DST%\"\r\n\
+         :END\r\n\
+         del \"%~f0\" > nul 2>&1\r\n"
+    );
+    fs::write(&bat_path, bat_content.as_bytes())
+        .map_err(|e| format!("创建更新脚本失败: {e}"))?;
+
+    Command::new("cmd")
+        .args(["/C", &bat_path.to_string_lossy()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动更新器失败: {e}"))?;
+
+    Ok(format!("v{} 已下载并校验完成，即将自动重启替换", info.version))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -145,6 +145,16 @@ struct NetRouteGuardApp {
     action_msg_rx: Option<Receiver<Result<String, String>>>,
     toast: Option<ToastMsg>,
     show_help: bool,
+    show_about: bool,
+
+    // Version check & self-update
+    update_checking: bool,
+    update_silent: bool,
+    update_check_rx: Option<Receiver<Result<core::RemoteVersionInfo, String>>>,
+    remote_update: Option<core::RemoteVersionInfo>,
+    update_status_msg: Option<String>,
+    update_downloading: bool,
+    update_apply_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl NetRouteGuardApp {
@@ -214,10 +224,19 @@ impl NetRouteGuardApp {
             action_msg_rx: None,
             toast: None,
             show_help: false,
+            show_about: false,
+            update_checking: false,
+            update_silent: false,
+            update_check_rx: None,
+            remote_update: None,
+            update_status_msg: None,
+            update_downloading: false,
+            update_apply_rx: None,
         };
         app.refresh_system_state();
         app.trigger_conn_refresh();
         app.trigger_scan_apps();
+        app.trigger_check_update(true);
         app
     }
 
@@ -567,6 +586,64 @@ impl NetRouteGuardApp {
                 }
             }
         }
+        if let Some(rx) = &self.update_check_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_check_rx = None;
+                self.update_checking = false;
+                let silent = self.update_silent;
+                self.update_silent = false;
+                match res {
+                    Ok(info) => {
+                        if core::is_newer_version(&info.version, core::APP_VERSION) {
+                            let ver = info.version.clone();
+                            self.remote_update = Some(info);
+                            self.update_status_msg = Some(format!("发现新版本 v{ver}"));
+                            if !silent {
+                                self.set_toast_ok(format!("发现新版本 v{ver}，可立即升级"));
+                            }
+                        } else {
+                            self.remote_update = None;
+                            self.update_status_msg = Some(format!(
+                                "当前已是最新版本 (v{})",
+                                core::APP_VERSION
+                            ));
+                            if !silent {
+                                self.set_toast_ok(format!(
+                                    "当前已是最新版本 (v{})",
+                                    core::APP_VERSION
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !silent {
+                            self.update_status_msg = Some(e.clone());
+                            self.set_toast_err(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.update_apply_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_apply_rx = None;
+                self.update_downloading = false;
+                match res {
+                    Ok(msg) => {
+                        self.set_toast_ok(msg);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(350));
+                            std::process::exit(0);
+                        });
+                    }
+                    Err(e) => {
+                        self.update_status_msg = Some(e.clone());
+                        self.set_toast_err(e);
+                    }
+                }
+            }
+        }
 
         if self.auto_refresh
             && self.tab == Tab::Activity
@@ -810,6 +887,9 @@ impl eframe::App for NetRouteGuardApp {
         if self.show_help {
             self.ui_help_modal(ctx, &theme);
         }
+        if self.show_about {
+            self.ui_about_modal(ctx, &theme);
+        }
 
         widgets::show_toast(ctx, &theme, &self.toast);
     }
@@ -824,7 +904,11 @@ impl NetRouteGuardApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(theme::bold_text("NetRouteGuard", 15.5, theme.text_primary));
-                ui.label(theme::body_text("智能网络分流管家", 11.5, theme.text_muted));
+                ui.label(theme::body_text(
+                    format!("v{} · 智能网络分流管家", core::APP_VERSION),
+                    11.5,
+                    theme.text_muted,
+                ));
             });
         });
 
@@ -948,7 +1032,7 @@ impl NetRouteGuardApp {
         }
 
         // Bottom Status & Utility Actions (fixed top-down spacing to avoid bottom_up card stretch)
-        let footer_h = 108.0;
+        let footer_h = 142.0;
         let spacer = (ui.available_height() - footer_h).max(16.0);
         ui.add_space(spacer);
 
@@ -1021,6 +1105,33 @@ impl NetRouteGuardApp {
                 self.show_help = true;
             }
         });
+
+        ui.add_space(6.0);
+        let has_update = self.remote_update.is_some();
+        if widgets::hyper_pill_button(
+            ui,
+            theme,
+            Some(if has_update {
+                Icon::Sparkles
+            } else {
+                Icon::ShieldCheck
+            }),
+            if has_update {
+                "发现新版本 · 立即更新"
+            } else {
+                "关于与检查更新"
+            },
+            if has_update {
+                BtnStyle::Soft(theme.green)
+            } else {
+                BtnStyle::Secondary
+            },
+            true,
+        )
+        .clicked()
+        {
+            self.show_about = true;
+        }
     }
 
     fn ui_page_header(&mut self, ui: &mut egui::Ui, theme: &Theme) {
@@ -3688,6 +3799,231 @@ impl NetRouteGuardApp {
                 });
             });
         });
+
+        ui.add_space(14.0);
+
+        // Card 5: About & Online Self-Update
+        widgets::hyper_card(ui, theme, |ui| {
+            self.ui_about_update_section(ui, theme);
+        });
+    }
+
+    fn trigger_check_update(&mut self, silent: bool) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        self.update_silent = silent;
+        if !silent {
+            self.update_status_msg = Some("正在从官网获取最新版本信息...".to_string());
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_check_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(core::check_latest_version());
+        });
+    }
+
+    fn trigger_apply_update(&mut self, info: core::RemoteVersionInfo) {
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_status_msg = Some(format!(
+            "正在下载 v{} 并校验 SHA256，请稍候...",
+            info.version
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.update_apply_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(core::download_and_apply_update(&info));
+        });
+    }
+
+    fn ui_about_update_section(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        ui.horizontal(|ui| {
+            icons::draw_squircle_badge(ui, Icon::ShieldCheck, theme.blue, 34.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(theme::bold_text(
+                    format!("关于 NetRouteGuard  v{}", core::APP_VERSION),
+                    15.0,
+                    theme.text_primary,
+                ));
+                ui.label(theme::body_text(
+                    "Windows 原生网络路由与连接管理工具 · 纯 Rust (eframe/egui) 构建",
+                    12.0,
+                    theme.text_secondary,
+                ));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = self.update_checking || self.update_downloading;
+                if widgets::hyper_pill_button(
+                    ui,
+                    theme,
+                    Some(Icon::Refresh),
+                    if self.update_checking {
+                        "检查中..."
+                    } else {
+                        "检查更新"
+                    },
+                    BtnStyle::Soft(theme.blue),
+                    !busy,
+                )
+                .clicked()
+                {
+                    self.trigger_check_update(false);
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::hyper_pill_button(
+                ui,
+                theme,
+                Some(Icon::Globe),
+                "访问官网 (loncoo.com)",
+                BtnStyle::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                core::open_url(core::WEBSITE_URL);
+            }
+            if widgets::hyper_pill_button(
+                ui,
+                theme,
+                Some(Icon::Globe),
+                "GitHub 开源仓库",
+                BtnStyle::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                core::open_url(core::GITHUB_URL);
+            }
+        });
+
+        if let Some(msg) = &self.update_status_msg {
+            ui.add_space(8.0);
+            let col = if self.remote_update.is_some() {
+                theme.readable(theme.green)
+            } else {
+                theme.text_secondary
+            };
+            ui.label(theme::body_text(msg.clone(), 12.5, col));
+        }
+
+        if let Some(info) = self.remote_update.clone() {
+            ui.add_space(10.0);
+            Frame::none()
+                .fill(theme.subtle_bg)
+                .stroke(Stroke::new(1.0_f32, theme.card_border))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold_text(
+                            format!("新版本 v{}", info.version),
+                            13.5,
+                            theme.readable(theme.green),
+                        ));
+                        let mut meta_parts = Vec::new();
+                        if !info.updated_at.trim().is_empty() {
+                            meta_parts.push(info.updated_at.clone());
+                        }
+                        if !info.size_mb.trim().is_empty() {
+                            meta_parts.push(info.size_mb.clone());
+                        }
+                        if !meta_parts.is_empty() {
+                            ui.label(theme::body_text(
+                                meta_parts.join(" · "),
+                                12.0,
+                                theme.text_muted,
+                            ));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::hyper_pill_button(
+                                ui,
+                                theme,
+                                Some(Icon::Sparkles),
+                                if self.update_downloading {
+                                    "正在下载升级..."
+                                } else {
+                                    "立即下载并升级"
+                                },
+                                BtnStyle::Primary,
+                                !self.update_downloading,
+                            )
+                            .clicked()
+                            {
+                                self.trigger_apply_update(info.clone());
+                            }
+                        });
+                    });
+                    if !info.changelog.trim().is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(theme::body_text(
+                            info.changelog.clone(),
+                            12.0,
+                            theme.text_secondary,
+                        ));
+                    }
+                });
+        }
+    }
+
+    fn ui_about_modal(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("about_backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                );
+                if resp.clicked() {
+                    self.show_about = false;
+                }
+            });
+
+        egui::Window::new("about_modal_win")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(520.0, 0.0))
+            .order(egui::Order::Foreground)
+            .frame(
+                Frame::none()
+                    .fill(theme.card)
+                    .stroke(Stroke::new(1.0_f32, theme.card_border))
+                    .rounding(Rounding::same(22.0))
+                    .inner_margin(Margin::same(22.0)),
+            )
+            .show(ctx, |ui| {
+                self.ui_about_update_section(ui, theme);
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::hyper_pill_button(
+                        ui,
+                        theme,
+                        Some(Icon::Close),
+                        "关闭",
+                        BtnStyle::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.show_about = false;
+                    }
+                });
+            });
     }
 
     // ==================== BEGINNER GUIDE MODAL ====================
