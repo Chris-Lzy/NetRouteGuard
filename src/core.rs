@@ -2134,7 +2134,7 @@ pub fn check_latest_version() -> Result<RemoteVersionInfo, String> {
     let url = format!("{VERSION_MANIFEST_URL}?ts={ts}");
 
     let curl_out = Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "8", "--max-time", "15", &url])
+        .args(["-fsSL", "--ssl-revoke-best-effort", "--connect-timeout", "8", "--max-time", "15", &url])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
@@ -2230,6 +2230,7 @@ pub fn download_and_apply_update(info: &RemoteVersionInfo) -> Result<String, Str
     let curl_out = Command::new("curl")
         .args([
             "-fsSL",
+            "--ssl-revoke-best-effort",
             "--connect-timeout",
             "15",
             "--max-time",

@@ -2,9 +2,20 @@
 /target/
 *.exe
 
-# Local user configs, backups, and generated launchers
+# Local user configs, secrets, caches, backups, and generated launchers
 rules.json
+rules_v3.json
+secrets.dpapi.json
+*.dpapi.json
+geo_cache.json
 /backups/
 /launchers/
 *.lnk
 *.bat
+
+# Server runtime & databases
+server/__pycache__/
+server/*.db
+server/*.db-wal
+server/*.db-shm
+*.pyc

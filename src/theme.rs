@@ -7,21 +7,30 @@ pub struct Theme {
     pub dark: bool,
     pub canvas: Color32,
     pub sidebar: Color32,
+    pub toolbar: Color32,
     pub card: Color32,
     pub card_border: Color32,
+    pub table_head: Color32,
     pub subtle_bg: Color32,
     pub hover_bg: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
     pub divider: Color32,
-    // Apple System Semantic Palette
     pub blue: Color32,
+    pub blue_soft: Color32,
     pub green: Color32,
-    pub orange: Color32,
+    pub green_soft: Color32,
+    pub green_border: Color32,
     pub red: Color32,
-    pub indigo: Color32,
-    pub teal: Color32,
+    pub red_dot: Color32,
+    pub red_soft: Color32,
+    pub red_soft_strong: Color32,
+    pub red_border: Color32,
+    pub amber: Color32,
+    pub amber_soft: Color32,
+    pub orange: Color32,
+    pub seg_bg: Color32,
 }
 
 impl Theme {
@@ -33,73 +42,80 @@ impl Theme {
         }
     }
 
+    /// Exact tokens from netrouteguard-v3-ui.html (macOS Sequoia Light)
     pub fn light() -> Self {
         Self {
             dark: false,
-            canvas: Color32::from_rgb(244, 246, 250),       // #F4F6FA
-            sidebar: Color32::from_rgb(236, 240, 246),      // #ECF0F6
-            card: Color32::from_rgb(255, 255, 255),         // #FFFFFF
-            card_border: Color32::from_rgb(229, 233, 242),  // #E5E9F2
-            subtle_bg: Color32::from_rgb(242, 244, 248),    // #F2F4F8
-            hover_bg: Color32::from_rgb(232, 237, 246),     // #E8EDF6
-            text_primary: Color32::from_rgb(22, 27, 38),    // #161B26
-            text_secondary: Color32::from_rgb(94, 104, 123),// #5E687B
-            text_muted: Color32::from_rgb(142, 151, 168),   // #8E97A8
-            divider: Color32::from_rgb(232, 236, 243),      // #E8ECF3
-            blue: Color32::from_rgb(0, 122, 255),           // #007AFF
-            green: Color32::from_rgb(52, 199, 89),          // #34C759
-            orange: Color32::from_rgb(255, 149, 0),         // #FF9500
-            red: Color32::from_rgb(255, 59, 48),            // #FF3B30
-            indigo: Color32::from_rgb(88, 86, 214),         // #5856D6
-            teal: Color32::from_rgb(48, 176, 199),          // #30B0C7
+            canvas: Color32::from_rgb(245, 246, 248),          // #F5F6F8
+            sidebar: Color32::from_rgb(242, 243, 246),         // #F2F3F6
+            toolbar: Color32::from_rgb(255, 255, 255),         // #FFFFFF
+            card: Color32::from_rgb(255, 255, 255),            // #FFFFFF
+            card_border: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
+            table_head: Color32::from_rgb(247, 247, 249),      // #F7F7F9
+            subtle_bg: Color32::from_rgb(245, 246, 248),       // #F5F6F8
+            hover_bg: Color32::from_rgb(249, 250, 251),        // #F9FAFB
+            text_primary: Color32::from_rgb(29, 29, 31),       // #1D1D1F
+            text_secondary: Color32::from_rgb(110, 110, 115),  // #6E6E73
+            text_muted: Color32::from_rgb(142, 142, 147),      // #8E8E93
+            divider: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
+            blue: Color32::from_rgb(0, 122, 255),              // #007AFF
+            blue_soft: Color32::from_rgba_unmultiplied(0, 122, 255, 28),
+            green: Color32::from_rgb(36, 138, 61),             // #248A3D
+            green_soft: Color32::from_rgb(236, 248, 239),      // #ECF8EF
+            green_border: Color32::from_rgba_unmultiplied(36, 138, 61, 56),
+            red: Color32::from_rgb(201, 42, 42),               // #C92A2A
+            red_dot: Color32::from_rgb(255, 59, 48),           // #FF3B30
+            red_soft: Color32::from_rgb(255, 240, 239),        // #FFF0EF
+            red_soft_strong: Color32::from_rgb(255, 228, 226), // #FFE4E2
+            red_border: Color32::from_rgba_unmultiplied(255, 59, 48, 72),
+            amber: Color32::from_rgb(166, 82, 0),              // #A65200
+            amber_soft: Color32::from_rgb(255, 245, 230),      // #FFF5E6
+            orange: Color32::from_rgb(255, 149, 0),            // #FF9500
+            seg_bg: Color32::from_rgba_unmultiplied(118, 118, 128, 30),
         }
     }
 
+    /// Exact tokens from netrouteguard-v3-ui.html (macOS Sequoia Dark)
     pub fn dark() -> Self {
         Self {
             dark: true,
-            canvas: Color32::from_rgb(17, 19, 24),          // #111318
-            sidebar: Color32::from_rgb(22, 25, 32),         // #161920
-            card: Color32::from_rgb(28, 32, 41),            // #1C2029
-            card_border: Color32::from_rgb(41, 47, 61),     // #292F3D
-            subtle_bg: Color32::from_rgb(36, 41, 54),       // #242936
-            hover_bg: Color32::from_rgb(44, 51, 68),        // #2C3344
-            text_primary: Color32::from_rgb(243, 245, 249), // #F3F5F9
-            text_secondary: Color32::from_rgb(156, 165, 184), // #9CA5B8
-            text_muted: Color32::from_rgb(110, 119, 139),   // #6E778B
-            divider: Color32::from_rgb(40, 46, 60),         // #282E3C
-            blue: Color32::from_rgb(10, 132, 255),          // #0A84FF
-            green: Color32::from_rgb(48, 209, 88),          // #30D158
-            orange: Color32::from_rgb(255, 159, 10),        // #FF9F0A
-            red: Color32::from_rgb(255, 69, 58),            // #FF453A
-            indigo: Color32::from_rgb(94, 92, 230),         // #5E5CE6
-            teal: Color32::from_rgb(64, 200, 224),          // #40C8E0
+            canvas: Color32::from_rgb(22, 22, 25),             // #161619
+            sidebar: Color32::from_rgb(36, 36, 41),            // #242429
+            toolbar: Color32::from_rgb(30, 30, 34),            // #1E1E22
+            card: Color32::from_rgb(37, 37, 42),               // #25252A
+            card_border: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            table_head: Color32::from_rgb(42, 42, 48),         // #2A2A30
+            subtle_bg: Color32::from_rgb(34, 34, 38),          // #222226
+            hover_bg: Color32::from_rgb(44, 44, 50),           // #2C2C32
+            text_primary: Color32::from_rgb(242, 242, 247),    // #F2F2F7
+            text_secondary: Color32::from_rgb(161, 161, 166),  // #A1A1A6
+            text_muted: Color32::from_rgb(124, 124, 130),      // #7C7C82
+            divider: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            blue: Color32::from_rgb(10, 132, 255),             // #0A84FF
+            blue_soft: Color32::from_rgba_unmultiplied(10, 132, 255, 52),
+            green: Color32::from_rgb(76, 217, 100),            // #4CD964
+            green_soft: Color32::from_rgba_unmultiplied(48, 209, 88, 34),
+            green_border: Color32::from_rgba_unmultiplied(48, 209, 88, 66),
+            red: Color32::from_rgb(255, 123, 114),             // #FF7B72
+            red_dot: Color32::from_rgb(255, 69, 58),           // #FF453A
+            red_soft: Color32::from_rgba_unmultiplied(255, 69, 58, 42),
+            red_soft_strong: Color32::from_rgba_unmultiplied(255, 69, 58, 62),
+            red_border: Color32::from_rgba_unmultiplied(255, 69, 58, 96),
+            amber: Color32::from_rgb(255, 179, 64),            // #FFB340
+            amber_soft: Color32::from_rgba_unmultiplied(255, 159, 10, 36),
+            orange: Color32::from_rgb(255, 159, 10),
+            seg_bg: Color32::from_rgba_unmultiplied(118, 118, 128, 72),
         }
     }
 
     pub fn tint(&self, color: Color32) -> Color32 {
-        let alpha = if self.dark { 48 } else { 30 };
+        let alpha = if self.dark { 48 } else { 28 };
         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
     }
 
     pub fn strong_tint(&self, color: Color32) -> Color32 {
-        let alpha = if self.dark { 74 } else { 46 };
+        let alpha = if self.dark { 74 } else { 44 };
         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
-    }
-
-    /// Readable semantic foreground color for text/badges in light/dark mode
-    pub fn readable(&self, color: Color32) -> Color32 {
-        if self.dark {
-            color
-        } else if color == self.green {
-            Color32::from_rgb(24, 148, 66)
-        } else if color == self.orange {
-            Color32::from_rgb(198, 104, 0)
-        } else if color == self.teal {
-            Color32::from_rgb(16, 128, 150)
-        } else {
-            color
-        }
     }
 }
 
@@ -118,83 +134,84 @@ pub fn body_text(text: impl Into<String>, size: f32, color: Color32) -> RichText
     RichText::new(text).size(size).color(color)
 }
 
-pub fn setup_fonts(ctx: &egui::Context) {
+pub fn mono_text(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .family(FontFamily::Monospace)
+        .size(size)
+        .color(color)
+}
+
+pub fn setup_fonts_and_style(ctx: &egui::Context, dark: bool) {
     let mut fonts = egui::FontDefinitions::default();
-    let regular_candidates = [
+
+    let reg_candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
     ];
-    let mut regular_loaded = false;
-    for path in regular_candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts.font_data.insert(
-                "msyh".to_string(),
-                egui::FontData::from_owned(bytes).into(),
-            );
+    let bold_candidates = [
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
+    ];
+    let mono_candidates = [
+        r"C:\Windows\Fonts\CascadiaCode.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ];
+
+    for p in reg_candidates {
+        if let Ok(bytes) = fs::read(p) {
+            fonts
+                .font_data
+                .insert("cjk_reg".to_owned(), egui::FontData::from_owned(bytes));
             fonts
                 .families
                 .entry(FontFamily::Proportional)
                 .or_default()
-                .insert(0, "msyh".to_string());
+                .insert(0, "cjk_reg".to_owned());
             fonts
                 .families
                 .entry(FontFamily::Monospace)
                 .or_default()
-                .push("msyh".to_string());
-            regular_loaded = true;
+                .push("cjk_reg".to_owned());
             break;
         }
     }
 
-    let bold_candidates = [
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\msyhbd.ttf",
-    ];
-    let mut bold_loaded = false;
-    for path in bold_candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts.font_data.insert(
-                "msyhbd".to_string(),
-                egui::FontData::from_owned(bytes).into(),
-            );
+    for p in bold_candidates {
+        if let Ok(bytes) = fs::read(p) {
+            fonts
+                .font_data
+                .insert("cjk_bold".to_owned(), egui::FontData::from_owned(bytes));
             fonts
                 .families
-                .entry(bold_family())
-                .or_default()
-                .push("msyhbd".to_string());
-            if regular_loaded {
-                fonts
-                    .families
-                    .entry(bold_family())
-                    .or_default()
-                    .push("msyh".to_string());
-            }
-            bold_loaded = true;
+                .insert(bold_family(), vec!["cjk_bold".to_owned()]);
             break;
         }
     }
-    if !bold_loaded && regular_loaded {
-        fonts
-            .families
-            .entry(bold_family())
-            .or_default()
-            .push("msyh".to_string());
+
+    for p in mono_candidates {
+        if let Ok(bytes) = fs::read(p) {
+            fonts
+                .font_data
+                .insert("win_mono".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "win_mono".to_owned());
+            break;
+        }
     }
 
     ctx.set_fonts(fonts);
+    apply_theme(ctx, dark);
 }
 
-pub fn apply_visuals(ctx: &egui::Context, dark: bool) {
+pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     let t = Theme::get(dark);
-    let mut style = (*ctx.style()).clone();
-
-    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(14.0, 8.0);
-    style.spacing.window_margin = egui::Margin::same(16.0);
-    style.spacing.scroll.bar_width = 7.0;
-    style.spacing.scroll.handle_min_length = 28.0;
-
     let mut visuals = if dark {
         egui::Visuals::dark()
     } else {
@@ -203,38 +220,41 @@ pub fn apply_visuals(ctx: &egui::Context, dark: bool) {
 
     visuals.panel_fill = t.canvas;
     visuals.window_fill = t.card;
-    visuals.extreme_bg_color = t.subtle_bg;
+    visuals.extreme_bg_color = t.card;
     visuals.faint_bg_color = t.subtle_bg;
-    visuals.window_rounding = Rounding::same(20.0);
-    visuals.window_stroke = Stroke::new(1.0_f32, t.card_border);
     visuals.override_text_color = Some(t.text_primary);
-    visuals.selection.bg_fill = t.strong_tint(t.blue);
-    visuals.selection.stroke = Stroke::new(1.0_f32, t.blue);
+    visuals.window_rounding = Rounding::same(12.0);
+    visuals.window_stroke = Stroke::new(1.0, t.card_border);
+
+    visuals.selection.bg_fill = t.blue_soft;
+    visuals.selection.stroke = Stroke::new(1.0, t.blue);
 
     visuals.widgets.noninteractive.bg_fill = t.card;
-    visuals.widgets.noninteractive.weak_bg_fill = t.subtle_bg;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t.divider);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
-    visuals.widgets.noninteractive.rounding = Rounding::same(12.0);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.divider);
+    visuals.widgets.noninteractive.rounding = Rounding::same(7.0);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text_primary);
 
-    visuals.widgets.inactive.bg_fill = t.subtle_bg;
-    visuals.widgets.inactive.weak_bg_fill = t.subtle_bg;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.card_border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
-    visuals.widgets.inactive.rounding = Rounding::same(12.0);
+    visuals.widgets.inactive.bg_fill = t.card;
+    visuals.widgets.inactive.weak_bg_fill = t.card;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, t.card_border);
+    visuals.widgets.inactive.rounding = Rounding::same(7.0);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text_primary);
 
     visuals.widgets.hovered.bg_fill = t.hover_bg;
     visuals.widgets.hovered.weak_bg_fill = t.hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.blue);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
-    visuals.widgets.hovered.rounding = Rounding::same(12.0);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, t.blue);
+    visuals.widgets.hovered.rounding = Rounding::same(7.0);
 
-    visuals.widgets.active.bg_fill = t.strong_tint(t.blue);
-    visuals.widgets.active.weak_bg_fill = t.strong_tint(t.blue);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, t.blue);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
-    visuals.widgets.active.rounding = Rounding::same(12.0);
+    visuals.widgets.active.bg_fill = t.blue_soft;
+    visuals.widgets.active.weak_bg_fill = t.blue_soft;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, t.blue);
+    visuals.widgets.active.rounding = Rounding::same(7.0);
 
-    style.visuals = visuals;
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.scroll.bar_width = 6.0;
     ctx.set_style(style);
 }
