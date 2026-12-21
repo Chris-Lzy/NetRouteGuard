@@ -17,6 +17,8 @@ pub enum Icon {
     Sun,
     Moon,
     Copy,
+    ExternalLink,
+    ChevronDown,
     Lock,
 }
 
@@ -156,18 +158,75 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Moon => {
+            // Exact circle-circle crescent moon opening toward upper-right
+            let r_outer = s * 0.34;
+            let dx = s * 0.14;
+            let dy = -s * 0.14;
+            let ic = Pos2::new(c.x + dx, c.y + dy);
+            let r_inner = s * 0.27;
+            let d = (dx * dx + dy * dy).sqrt();
+            let dir = dy.atan2(dx);
+            let alpha = ((r_outer * r_outer + d * d - r_inner * r_inner) / (2.0 * r_outer * d))
+                .clamp(-1.0, 1.0)
+                .acos();
+            let a1 = dir + alpha; // lower-right tip
+            let a2 = dir - alpha + std::f32::consts::TAU; // upper tip (going around bottom-left)
             let mut pts = Vec::new();
             for i in 0..=16 {
-                let a = (40.0 + 250.0 * (i as f32 / 16.0)).to_radians();
-                pts.push(Pos2::new(c.x + s * 0.32 * a.cos(), c.y + s * 0.32 * a.sin()));
+                let t = i as f32 / 16.0;
+                let a = a1 + (a2 - a1) * t;
+                pts.push(Pos2::new(c.x + r_outer * a.cos(), c.y + r_outer * a.sin()));
             }
-            painter.add(PathShape::line(pts, stroke));
+            let p_top = pts[pts.len() - 1];
+            let p_bot = pts[0];
+            let mut ia_top = (p_top.y - ic.y).atan2(p_top.x - ic.x);
+            let mut ia_bot = (p_bot.y - ic.y).atan2(p_bot.x - ic.x);
+            let dir_to_c = (-dy).atan2(-dx);
+            // Sweep inner arc decreasing so it passes through dir_to_c (the concave bite)
+            while ia_top < dir_to_c {
+                ia_top += std::f32::consts::TAU;
+            }
+            while ia_bot > dir_to_c {
+                ia_bot -= std::f32::consts::TAU;
+            }
+            for i in 1..12 {
+                let t = i as f32 / 12.0;
+                let a = ia_top + (ia_bot - ia_top) * t;
+                pts.push(Pos2::new(ic.x + r_inner * a.cos(), ic.y + r_inner * a.sin()));
+            }
+            painter.add(PathShape::closed_line(pts, stroke));
         }
         Icon::Copy => {
             let back = Rect::from_center_size(p(-0.08, -0.08), Vec2::splat(s * 0.44));
             let front = Rect::from_center_size(p(0.10, 0.10), Vec2::splat(s * 0.44));
             painter.rect_stroke(back, Rounding::same(2.0), stroke);
             painter.rect_stroke(front, Rounding::same(2.0), stroke);
+        }
+        Icon::ExternalLink => {
+            painter.add(PathShape::line(
+                vec![p(0.10, -0.34), p(0.34, -0.34), p(0.34, -0.10)],
+                stroke,
+            ));
+            painter.line_segment([p(-0.04, 0.04), p(0.33, -0.33)], stroke);
+            painter.add(PathShape::line(
+                vec![
+                    p(0.34, 0.08),
+                    p(0.34, 0.28),
+                    p(0.28, 0.34),
+                    p(-0.28, 0.34),
+                    p(-0.34, 0.28),
+                    p(-0.34, -0.28),
+                    p(-0.28, -0.34),
+                    p(-0.08, -0.34),
+                ],
+                stroke,
+            ));
+        }
+        Icon::ChevronDown => {
+            painter.add(PathShape::line(
+                vec![p(-0.26, -0.10), p(0.0, 0.16), p(0.26, -0.10)],
+                stroke,
+            ));
         }
         Icon::Lock => {
             let body = Rect::from_center_size(p(0.0, 0.14), Vec2::new(s * 0.52, s * 0.42));

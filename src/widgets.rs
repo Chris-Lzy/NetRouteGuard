@@ -46,15 +46,11 @@ pub fn mac_button(
             } else {
                 theme.blue
             };
-            (f, Stroke::new(1.0, f), Color32::WHITE)
+            (f, Stroke::new(1.0_f32, f), Color32::WHITE)
         }
         BtnKind::Danger => {
-            let f = if resp.hovered() {
-                theme.red_soft_strong
-            } else {
-                theme.red_soft_strong
-            };
-            (f, Stroke::new(1.0, theme.red_border), theme.red)
+            let f = theme.red_soft_strong;
+            (f, Stroke::new(1.0_f32, theme.red_border), theme.red)
         }
         BtnKind::Ghost => {
             let f = if resp.hovered() {
@@ -70,7 +66,7 @@ pub fn mac_button(
             } else {
                 theme.card
             };
-            (f, Stroke::new(1.0, theme.card_border), theme.text_primary)
+            (f, Stroke::new(1.0_f32, theme.card_border), theme.text_primary)
         }
     };
 
@@ -127,7 +123,7 @@ pub fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Col
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
     ui.painter()
-        .rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, border));
+        .rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, border));
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -196,7 +192,7 @@ pub fn mac_segmented<T: Copy + PartialEq>(
                         ui.painter().rect_stroke(
                             rect,
                             Rounding::same(6.0),
-                            Stroke::new(0.5, theme.card_border),
+                            Stroke::new(0.5_f32, theme.card_border),
                         );
                     }
                     ui.painter().text(
@@ -249,7 +245,7 @@ pub fn mode_segmented(ui: &mut egui::Ui, theme: &Theme, is_proxy: bool) -> Optio
                             theme.green_border
                         };
                         ui.painter().rect_filled(rect, Rounding::same(5.5), bg);
-                        ui.painter().rect_stroke(rect, Rounding::same(5.5), Stroke::new(1.0, brd));
+                        ui.painter().rect_stroke(rect, Rounding::same(5.5), Stroke::new(1.0_f32, brd));
                     }
                     ui.painter().text(
                         rect.center(),
@@ -300,6 +296,145 @@ pub fn draw_toast(ctx: &egui::Context, theme: &Theme, toast: &Option<Toast>) {
                 });
         });
     ctx.request_repaint_after(std::time::Duration::from_millis(200));
+}
+
+pub fn mac_button_icon(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    icon: crate::icons::Icon,
+    label: &str,
+    full_width: bool,
+) -> egui::Response {
+    let font_size = 11.5;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(font_size),
+        theme.text_primary,
+    );
+    let icon_sz = 12.5;
+    let gap = 5.0;
+    let content_w = icon_sz + gap + galley.size().x;
+    let width = if full_width {
+        ui.available_width().max(content_w + 16.0)
+    } else {
+        content_w + 20.0
+    };
+    let height = if full_width { 26.0 } else { 24.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fill = if resp.hovered() { theme.hover_bg } else { theme.card };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(6.0), fill);
+    p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, theme.card_border));
+    let start_x = rect.center().x - content_w * 0.5;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(start_x + icon_sz * 0.5, rect.center().y),
+        Vec2::splat(icon_sz),
+    );
+    crate::icons::draw_icon(p, icon_rect, icon, theme.text_primary);
+    p.text(
+        egui::pos2(start_x + icon_sz + gap, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(font_size),
+        theme.text_primary,
+    );
+    resp
+}
+
+/// Custom macOS HTML-style dropdown select (blue-tinted for active subscription column!).
+pub fn mac_select_box(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    id: impl std::hash::Hash,
+    width: f32,
+    selected: &str,
+    options: &[String],
+    active_tint: bool,
+) -> Option<String> {
+    let mut picked = None;
+    let height = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(80.0), height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let popup_id = ui.make_persistent_id(id);
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    let bg = if active_tint {
+        theme.blue_soft
+    } else if resp.hovered() {
+        theme.hover_bg
+    } else {
+        theme.card
+    };
+    let accent_fg = if theme.dark {
+        Color32::from_rgb(110, 185, 255)
+    } else {
+        theme.blue
+    };
+    let fg = if active_tint {
+        accent_fg
+    } else {
+        theme.text_primary
+    };
+    let border = if active_tint {
+        if theme.dark {
+            Color32::from_rgb(46, 98, 160)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 122, 255, 68)
+        }
+    } else if resp.hovered() {
+        theme.blue
+    } else {
+        theme.card_border
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(7.0), bg);
+    p.rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0_f32, border));
+
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 9.0, rect.top()),
+        egui::pos2(rect.right() - 24.0, rect.bottom()),
+    );
+    let shown = ellipsize_text(selected, ((text_rect.width() / 8.0).max(6.0)) as usize);
+    p.with_clip_rect(text_rect).text(
+        egui::pos2(text_rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        shown,
+        egui::FontId::proportional(12.0),
+        fg,
+    );
+    let chev_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 12.0, rect.center().y),
+        Vec2::splat(12.0),
+    );
+    crate::icons::draw_icon(p, chev_rect, crate::icons::Icon::ChevronDown, if active_tint { accent_fg } else { theme.text_secondary });
+
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(width.max(150.0));
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for opt in options {
+                    let is_sel = opt == selected;
+                    if ui.selectable_label(is_sel, opt).clicked() {
+                        if !is_sel {
+                            picked = Some(opt.clone());
+                        }
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+            });
+        },
+    );
+    picked
 }
 
 pub fn mac_button_full(
@@ -365,4 +500,39 @@ pub fn glyph_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         egui::FontId::new(10.5, theme::bold_family()),
         fg,
     );
+}
+
+pub fn mac_input(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    password: bool,
+) -> egui::Response {
+    let id = ui.next_auto_id().with("mac_in");
+    let had_focus = ui.memory(|m| m.has_focus(id));
+    let stroke_color = if had_focus {
+        theme.blue
+    } else if theme.dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 34)
+    };
+    let mut inner_resp: Option<egui::Response> = None;
+    Frame::none()
+        .fill(theme.card)
+        .stroke(Stroke::new(1.0_f32, stroke_color))
+        .rounding(Rounding::same(7.0))
+        .inner_margin(Margin::symmetric(9.0, 5.0))
+        .show(ui, |ui| {
+            let te = egui::TextEdit::singleline(text)
+                .id(id)
+                .frame(false)
+                .password(password)
+                .hint_text(hint)
+                .desired_width((width - 18.0).max(40.0));
+            inner_resp = Some(ui.add(te));
+        });
+    inner_resp.expect("mac_input inner response")
 }

@@ -8,14 +8,15 @@ mod icons;
 mod llm;
 mod mihomo;
 mod secrets;
+mod single_instance;
 mod sync;
 mod theme;
 mod widgets;
 
 use config_v3::{AiAdvice, ConfigV3, RouteRule, SyncPayload};
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, Frame, Layout, Margin, Rect, RichText, Rounding, Sense,
-    Shape, Stroke, TextEdit, UiBuilder, Vec2,
+    self, Align, Color32, CursorIcon, Frame, Layout, Margin, Rect, Rounding, Sense,
+    Shape, Stroke, UiBuilder, Vec2,
 };
 use icons::Icon;
 use mihomo::{ClashSubscription, MihomoStatus, TrafficCompareRow};
@@ -1059,8 +1060,8 @@ impl NetRouteGuardV3App {
                             },
                         );
 
-                        // Full-width Open Clash Verge button
-                        if widgets::mac_button_full(ui, theme, "打开 Clash Verge", BtnKind::Default).clicked() {
+                        // Full-width Open Clash Verge button with external-link icon matching HTML
+                        if widgets::mac_button_icon(ui, theme, Icon::ExternalLink, "打开 Clash Verge", true).clicked() {
                             match mihomo::open_clash_verge() {
                                 Ok(msg) => self.show_toast(msg, false),
                                 Err(e) => self.show_toast(e, true),
@@ -1248,7 +1249,7 @@ impl NetRouteGuardV3App {
                         self.show_toast(format!("已修复 {n} 项差异，正在重载 Mihomo"), false);
                     }
                 }
-                ui.add(TextEdit::singleline(&mut self.compare_search).hint_text("搜索应用或域名...").desired_width(165.0));
+                widgets::mac_input(ui, theme, &mut self.compare_search, "搜索应用或域名...", 165.0, false);
             });
         });
 
@@ -1642,7 +1643,7 @@ impl NetRouteGuardV3App {
                 if widgets::mac_button(ui, theme, "+ 新增规则", BtnKind::Primary, false).clicked() {
                     self.show_add_rule = !self.show_add_rule;
                 }
-                ui.add(TextEdit::singleline(&mut self.rule_search).hint_text("筛选规则...").desired_width(160.0));
+                widgets::mac_input(ui, theme, &mut self.rule_search, "筛选规则...", 160.0, false);
             });
         });
 
@@ -1663,8 +1664,8 @@ impl NetRouteGuardV3App {
                                 ui.selectable_value(&mut self.new_rule_kind, "app".to_string(), "进程");
                                 ui.selectable_value(&mut self.new_rule_kind, "domain".to_string(), "域名");
                             });
-                        ui.add(TextEdit::singleline(&mut self.new_rule_pattern).hint_text("例如 Code.exe 或 openai.com").desired_width(190.0));
-                        ui.add(TextEdit::singleline(&mut self.new_rule_desc).hint_text("备注（可选）").desired_width(140.0));
+                        widgets::mac_input(ui, theme, &mut self.new_rule_pattern, "例如 Code.exe 或 openai.com", 190.0, false);
+                        widgets::mac_input(ui, theme, &mut self.new_rule_desc, "备注（可选）", 140.0, false);
                         if let Some(p) = widgets::mode_segmented(ui, theme, self.new_rule_mode == "proxy") {
                             self.new_rule_mode = if p { "proxy" } else { "direct" }.to_string();
                         }
@@ -1891,51 +1892,86 @@ impl NetRouteGuardV3App {
 
                 for (pos, idx) in indices.iter().enumerate() {
                     let rule = &mut self.cfg.rules[*idx];
-                    Frame::none().fill(theme.card).inner_margin(Margin::symmetric(14.0, 9.0)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            if widgets::mac_switch(ui, &mut rule.enabled, theme.blue, theme.seg_bg).changed() {
+                    let pad_x = 14.0_f32;
+                    let pad_y = 9.0_f32;
+                    let sw_w = 40.0_f32;
+                    let slot_w = 156.0_f32;
+                    let swap_w = 108.0_f32;
+                    let del_w = 48.0_f32;
+                    let gaps = 12.0_f32 * 4.0;
+                    let info_w = (w - pad_x * 2.0 - sw_w - slot_w - swap_w - del_w - gaps).max(120.0);
+
+                    let start = ui.cursor().left_top();
+                    let bg_idx = ui.painter().add(Shape::Noop);
+
+                    // Measure Col 2 (Info) height dynamically first so wrapped descriptions never clip
+                    let info_x = start.x + pad_x + sw_w + 12.0;
+                    let info_rect = Rect::from_min_size(egui::pos2(info_x, start.y + pad_y), Vec2::new(info_w, 120.0));
+                    let mut info_ui = ui.new_child(UiBuilder::new().max_rect(info_rect).layout(Layout::top_down(Align::Min)));
+                    info_ui.set_clip_rect(info_rect.intersect(ui.clip_rect()));
+                    info_ui.spacing_mut().item_spacing.y = 3.0;
+                    info_ui.horizontal(|ui| {
+                        let max_ch = ((info_w - 58.0) / 7.5).max(12.0) as usize;
+                        ui.label(theme::mono_text(widgets::ellipsize_text(&rule.pattern, max_ch), 12.0, theme.text_primary))
+                            .on_hover_text(&rule.pattern);
+                        widgets::pill(ui, if rule.kind == "app" { "进程" } else { "域名" }, theme.text_secondary, theme.seg_bg, Color32::TRANSPARENT);
+                    });
+                    let desc = if rule.desc.trim().is_empty() { "自定义规则" } else { rule.desc.as_str() };
+                    let desc_ch = (info_w / 7.0).max(14.0) as usize;
+                    info_ui.label(theme::body_text(widgets::ellipsize_text(desc, desc_ch), 11.2, theme.text_secondary))
+                        .on_hover_text(desc);
+
+                    let row_h = (info_ui.min_rect().height() + pad_y * 2.0).max(58.0);
+                    let row_rect = Rect::from_min_size(start, Vec2::new(w, row_h));
+                    let mid_y = row_rect.center().y;
+                    ui.painter().set(bg_idx, Shape::rect_filled(row_rect, Rounding::ZERO, theme.card));
+
+                    // Col 1: Switch
+                    let sw_rect = Rect::from_min_size(egui::pos2(start.x + pad_x, mid_y - 9.0), Vec2::new(sw_w, 18.0));
+                    let mut sw_ui = ui.new_child(UiBuilder::new().max_rect(sw_rect).layout(Layout::left_to_right(Align::Center)));
+                    if widgets::mac_switch(&mut sw_ui, &mut rule.enabled, theme.blue, theme.seg_bg).changed() {
+                        *changed = true;
+                    }
+                    let mut x = info_x + info_w + 12.0;
+
+                    // Col 3: Slot select box matching HTML
+                    let slot_rect = Rect::from_min_size(egui::pos2(x, mid_y - 14.0), Vec2::new(slot_w, 28.0));
+                    let mut slot_ui = ui.new_child(UiBuilder::new().max_rect(slot_rect).layout(Layout::left_to_right(Align::Center)));
+                    if is_proxy {
+                        let slot_names: Vec<String> = slots_snap.iter().filter(|s| s.id != "direct").map(|s| s.name.clone()).collect();
+                        let cur_name = slots_snap.iter().find(|s| s.id == rule.slot).map(|s| s.name.clone()).unwrap_or_else(|| rule.slot.clone());
+                        if let Some(picked) = widgets::mac_select_box(&mut slot_ui, theme, format!("rd_slot_{}", rule.id), slot_w, &cur_name, &slot_names, true) {
+                            if let Some(found) = slots_snap.iter().find(|s| s.name == picked) {
+                                rule.slot = found.id.clone();
                                 *changed = true;
                             }
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::mono_text(widgets::ellipsize_text(&rule.pattern, 36), 12.0, theme.text_primary))
-                                        .on_hover_text(&rule.pattern);
-                                    widgets::pill(ui, if rule.kind == "app" { "进程" } else { "域名" }, theme.text_secondary, theme.seg_bg, Color32::TRANSPARENT);
-                                });
-                                let desc = if rule.desc.trim().is_empty() { "自定义规则" } else { rule.desc.as_str() };
-                                ui.label(theme::body_text(widgets::ellipsize_text(desc, 42), 11.2, theme.text_secondary));
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::mac_text_button_colored(ui, theme, "删除", theme.red).clicked() {
-                                    *delete_id = Some(rule.id.clone());
-                                }
-                                let swap_lbl = if is_proxy { "移至直连 Dock" } else { "移至代理 Dock" };
-                                if widgets::mac_button(ui, theme, swap_lbl, BtnKind::Default, true).clicked() {
-                                    *swap_id = Some(rule.id.clone());
-                                }
-                                let slot_lbl = if is_proxy {
-                                    slots_snap.iter().find(|s| s.id == rule.slot).map(|s| s.name.clone()).unwrap_or_else(|| rule.slot.clone())
-                                } else {
-                                    "DIRECT（直连）".to_string()
-                                };
-                                ui.add_enabled_ui(is_proxy, |ui| {
-                                    egui::ComboBox::from_id_salt(format!("rd_slot_{}", rule.id))
-                                        .width(136.0)
-                                        .selected_text(slot_lbl)
-                                        .show_ui(ui, |ui| {
-                                            for s in &slots_snap {
-                                                if s.id != "direct" && ui.selectable_value(&mut rule.slot, s.id.clone(), &s.name).changed() {
-                                                    *changed = true;
-                                                }
-                                            }
-                                        });
-                                });
-                            });
+                        }
+                    } else {
+                        let disabled = vec!["DIRECT（直连）".to_string()];
+                        slot_ui.add_enabled_ui(false, |ui| {
+                            let _ = widgets::mac_select_box(ui, theme, format!("rd_slot_{}", rule.id), slot_w, "DIRECT（直连）", &disabled, false);
                         });
-                    });
+                    }
+                    x += slot_w + 12.0;
+
+                    // Col 4: Move to opposite Dock
+                    let swap_rect = Rect::from_min_size(egui::pos2(x, mid_y - 12.0), Vec2::new(swap_w, 24.0));
+                    let mut swap_ui = ui.new_child(UiBuilder::new().max_rect(swap_rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                    let swap_lbl = if is_proxy { "移至直连 Dock" } else { "移至代理 Dock" };
+                    if widgets::mac_button(&mut swap_ui, theme, swap_lbl, BtnKind::Default, true).clicked() {
+                        *swap_id = Some(rule.id.clone());
+                    }
+                    x += swap_w + 12.0;
+
+                    // Col 5: Delete
+                    let del_rect = Rect::from_min_size(egui::pos2(x, mid_y - 12.0), Vec2::new(del_w, 24.0));
+                    let mut del_ui = ui.new_child(UiBuilder::new().max_rect(del_rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                    if widgets::mac_text_button_colored(&mut del_ui, theme, "删除", theme.red).clicked() {
+                        *delete_id = Some(rule.id.clone());
+                    }
+
+                    ui.advance_cursor_after_rect(row_rect);
+
                     if pos + 1 < indices.len() {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
                         ui.painter().rect_filled(r, Rounding::ZERO, theme.divider);
@@ -1977,89 +2013,111 @@ impl NetRouteGuardV3App {
             .rounding(Rounding::same(10.0))
             .inner_margin(Margin::same(0.0))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let w = ui.available_width();
+                ui.set_width(w);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    let slot_w = 172.0;
-                    let status_w = 80.0;
-                    let op_w = 68.0;
-                    let sc = subs_snap.len().max(1) as f32;
-                    let avail = (ui.available_width() - slot_w - status_w - op_w - 48.0).max(155.0 * sc);
-                    let sub_w = (avail / sc).clamp(155.0, 260.0);
 
-                    Frame::none()
-                        .fill(theme.table_head)
-                        .rounding(Rounding { nw: 9.0, ne: 9.0, sw: 0.0, se: 0.0 })
-                        .inner_margin(Margin::symmetric(12.0, 9.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(Vec2::new(slot_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.label(theme::bold_text("策略槽位", 12.0, theme.text_secondary));
-                                });
-                                for sub in &subs_snap {
-                                    ui.allocate_ui_with_layout(Vec2::new(sub_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-                                        ui.label(theme::bold_text(&sub.name, 12.0, theme.text_secondary));
-                                        if sub.is_current {
-                                            widgets::pill(ui, "当前", theme.blue, theme.blue_soft, Color32::TRANSPARENT);
-                                        }
-                                    });
-                                }
-                                ui.allocate_ui_with_layout(Vec2::new(status_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.label(theme::bold_text("映射状态", 12.0, theme.text_secondary));
-                                });
-                                ui.allocate_ui_with_layout(Vec2::new(op_w, 20.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                                    ui.label(theme::bold_text("操作", 12.0, theme.text_secondary));
-                                });
-                            });
-                        });
+                let pad_x = 12.0_f32;
+                let slot_w = 172.0_f32;
+                let status_w = 88.0_f32;
+                let op_w = 72.0_f32;
+                let gap = 12.0_f32;
+                let sc = subs_snap.len().max(1) as f32;
+                let fixed = pad_x * 2.0 + slot_w + status_w + op_w + gap * (sc + 2.0);
+                let sub_w = ((w - fixed) / sc).max(140.0);
+                let table_w = fixed + sub_w * sc;
+
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    // Header row (exact pixel positions matching HTML table!)
+                    let h_start = ui.cursor().left_top();
+                    let h_rect = Rect::from_min_size(h_start, Vec2::new(table_w.max(w), 38.0));
+                    ui.painter().rect_filled(
+                        h_rect,
+                        Rounding { nw: 10.0, ne: 10.0, sw: 0.0, se: 0.0 },
+                        theme.table_head,
+                    );
+                    let mut hx = h_start.x + pad_x;
+                    let hy = h_rect.center().y;
+                    ui.painter().text(egui::pos2(hx, hy), egui::Align2::LEFT_CENTER, "策略槽位", egui::FontId::new(12.0, theme::bold_family()), theme.text_secondary);
+                    hx += slot_w + gap;
+                    for sub in &subs_snap {
+                        let hr = Rect::from_min_size(egui::pos2(hx, h_start.y), Vec2::new(sub_w, 38.0));
+                        let mut hui = ui.new_child(UiBuilder::new().max_rect(hr).layout(Layout::left_to_right(Align::Center)));
+                        hui.label(theme::bold_text(widgets::ellipsize_text(&sub.name, 16), 12.0, theme.text_secondary));
+                        if sub.is_current {
+                            widgets::pill(&mut hui, "当前", theme.blue, theme.blue_soft, Color32::TRANSPARENT);
+                        }
+                        hx += sub_w + gap;
+                    }
+                    ui.painter().text(egui::pos2(hx, hy), egui::Align2::LEFT_CENTER, "映射状态", egui::FontId::new(12.0, theme::bold_family()), theme.text_secondary);
+                    hx += status_w + gap;
+                    ui.painter().text(egui::pos2(hx + op_w * 0.5, hy), egui::Align2::CENTER_CENTER, "操作", egui::FontId::new(12.0, theme::bold_family()), theme.text_secondary);
+                    ui.advance_cursor_after_rect(h_rect);
+                    let (hl, _) = ui.allocate_exact_size(Vec2::new(table_w.max(w), 1.0), Sense::hover());
+                    ui.painter().rect_filled(hl, Rounding::ZERO, theme.card_border);
 
                     let n = self.cfg.policy_slots.len();
                     for (i, slot) in self.cfg.policy_slots.iter_mut().enumerate() {
                         let ok = subs_snap.iter().all(|s| {
                             slot.sub_groups.get(&s.uid).map(|g| !g.is_empty() && s.groups.iter().any(|x| x == g)).unwrap_or(false)
                         });
-                        Frame::none().fill(theme.card).inner_margin(Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(Vec2::new(slot_w, 34.0), Layout::top_down(Align::Min), |ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(theme::bold_text(&slot.name, 12.5, theme.text_primary));
-                                    ui.label(theme::body_text(&slot.desc, 11.0, theme.text_secondary));
-                                });
-                                for sub in &subs_snap {
-                                    let cur = slot.sub_groups.get(&sub.uid).cloned().unwrap_or_else(|| "DIRECT".to_string());
-                                    ui.allocate_ui_with_layout(Vec2::new(sub_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
-                                        egui::ComboBox::from_id_salt(format!("pg_{}_{}", slot.id, sub.uid))
-                                            .width((sub_w - 14.0).max(120.0))
-                                            .selected_text(RichText::new(&cur).color(if sub.is_current { theme.blue } else { theme.text_primary }))
-                                            .show_ui(ui, |ui| {
-                                                for g in &sub.groups {
-                                                    let sel = g == &cur;
-                                                    if ui.selectable_label(sel, g).clicked() && !sel {
-                                                        slot.sub_groups.insert(sub.uid.clone(), g.clone());
-                                                        map_changed = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                }
-                                ui.allocate_ui_with_layout(Vec2::new(status_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
-                                    if ok {
-                                        widgets::pill(ui, "已映射", theme.green, theme.green_soft, theme.green_border);
-                                    } else {
-                                        widgets::pill(ui, "缺失组", theme.red, theme.red_soft_strong, theme.red_border);
-                                    }
-                                });
-                                ui.allocate_ui_with_layout(Vec2::new(op_w, 34.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                                    if slot.locked || slot.id == "direct" || slot.id == "default" {
-                                        ui.label(theme::body_text("锁定", 11.5, theme.text_muted));
-                                    } else if widgets::mac_text_button_colored(ui, theme, "删除", theme.red).clicked() {
-                                        del_slot_id = Some(slot.id.clone());
-                                    }
-                                });
-                            });
-                        });
+                        let r_start = ui.cursor().left_top();
+                        let bg_idx = ui.painter().add(Shape::Noop);
+                        let pad_y = 10.0_f32;
+
+                        // Measure Col 1 height dynamically so wrapped desc never clips!
+                        let c1_rect = Rect::from_min_size(egui::pos2(r_start.x + pad_x, r_start.y + pad_y), Vec2::new(slot_w, 120.0));
+                        let mut c1_ui = ui.new_child(UiBuilder::new().max_rect(c1_rect).layout(Layout::top_down(Align::Min)));
+                        c1_ui.set_clip_rect(c1_rect.intersect(ui.clip_rect()));
+                        c1_ui.spacing_mut().item_spacing.y = 2.0;
+                        c1_ui.label(theme::bold_text(&slot.name, 12.8, theme.text_primary));
+                        c1_ui.label(theme::body_text(&slot.desc, 11.2, theme.text_secondary));
+                        let row_h = (c1_ui.min_rect().height() + pad_y * 2.0).max(52.0);
+                        let row_rect = Rect::from_min_size(r_start, Vec2::new(table_w.max(w), row_h));
+                        let mid_y = row_rect.center().y;
+
+                        ui.painter().set(bg_idx, Shape::rect_filled(row_rect, Rounding::ZERO, theme.card));
+
+                        let mut rx = r_start.x + pad_x + slot_w + gap;
+                        for sub in &subs_snap {
+                            let cur = slot.sub_groups.get(&sub.uid).cloned().unwrap_or_else(|| "DIRECT".to_string());
+                            let sr = Rect::from_min_size(egui::pos2(rx, mid_y - 14.0), Vec2::new(sub_w, 28.0));
+                            let mut sui = ui.new_child(UiBuilder::new().max_rect(sr).layout(Layout::left_to_right(Align::Center)));
+                            if let Some(picked) = widgets::mac_select_box(
+                                &mut sui,
+                                theme,
+                                format!("pg_{}_{}", slot.id, sub.uid),
+                                sub_w,
+                                &cur,
+                                &sub.groups,
+                                sub.is_current,
+                            ) {
+                                slot.sub_groups.insert(sub.uid.clone(), picked);
+                                map_changed = true;
+                            }
+                            rx += sub_w + gap;
+                        }
+
+                        let st_rect = Rect::from_min_size(egui::pos2(rx, mid_y - 10.0), Vec2::new(status_w, 20.0));
+                        let mut st_ui = ui.new_child(UiBuilder::new().max_rect(st_rect).layout(Layout::left_to_right(Align::Center)));
+                        if ok {
+                            widgets::pill(&mut st_ui, "已映射", theme.green, theme.green_soft, theme.green_border);
+                        } else {
+                            widgets::pill(&mut st_ui, "缺失组", theme.red, theme.red_soft_strong, theme.red_border);
+                        }
+                        rx += status_w + gap;
+
+                        let op_rect = Rect::from_min_size(egui::pos2(rx, mid_y - 12.0), Vec2::new(op_w, 24.0));
+                        let mut op_ui = ui.new_child(UiBuilder::new().max_rect(op_rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                        if slot.locked || slot.id == "direct" || slot.id == "default" {
+                            op_ui.label(theme::body_text("锁定", 11.5, theme.text_muted));
+                        } else if widgets::mac_text_button_colored(&mut op_ui, theme, "删除", theme.red).clicked() {
+                            del_slot_id = Some(slot.id.clone());
+                        }
+
+                        ui.advance_cursor_after_rect(row_rect);
                         if i + 1 < n {
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(table_w.max(w), 1.0), Sense::hover());
                             ui.painter().rect_filled(r, Rounding::ZERO, theme.divider);
                         }
                     }
@@ -2118,8 +2176,8 @@ impl NetRouteGuardV3App {
                                     Err(e) => self.show_toast(e, true),
                                 }
                             }
-                            ui.add(TextEdit::singleline(&mut self.new_slot_desc).hint_text("说明（可选）").desired_width(165.0));
-                            ui.add(TextEdit::singleline(&mut self.new_slot_name).hint_text("例如：开发 / GitHub").desired_width(165.0));
+                            widgets::mac_input(ui, theme, &mut self.new_slot_desc, "说明（可选）", 165.0, false);
+                            widgets::mac_input(ui, theme, &mut self.new_slot_name, "例如：开发 / GitHub", 165.0, false);
                         });
                     });
                 });
@@ -2234,8 +2292,8 @@ impl NetRouteGuardV3App {
                                         let _ = tx.send(sync::auth_login(&s, &e, &p).map(|a| (format!("登录成功：{}", a.email), a.token, a.email)));
                                     });
                                 }
-                                ui.add(TextEdit::singleline(&mut self.sync_password_input).password(true).hint_text("密码（≥8位）").desired_width(120.0));
-                                if ui.add(TextEdit::singleline(&mut self.cfg.sync.email).hint_text("邮箱 / 用户名").desired_width(155.0)).changed() {
+                                widgets::mac_input(ui, theme, &mut self.sync_password_input, "密码（≥8位）", 130.0, true);
+                                if widgets::mac_input(ui, theme, &mut self.cfg.sync.email, "邮箱 / 用户名", 165.0, false).changed() {
                                     let _ = self.cfg.save();
                                 }
                             }
@@ -2253,7 +2311,7 @@ impl NetRouteGuardV3App {
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             widgets::pill(ui, "已启用", theme.green, theme.green_soft, theme.green_border);
-                            ui.add(TextEdit::singleline(&mut self.sync_passphrase_input).password(true).hint_text("同步加密口令").desired_width(210.0));
+                            widgets::mac_input(ui, theme, &mut self.sync_passphrase_input, "同步加密口令", 210.0, true);
                         });
                     });
                 });
@@ -2386,7 +2444,7 @@ impl NetRouteGuardV3App {
                             ui.label(theme::body_text("默认小米 MiMo（兼容 OpenAI 格式）", 11.5, theme.text_secondary));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(TextEdit::singleline(&mut self.cfg.llm.base_url).desired_width(280.0)).changed() {
+                            if widgets::mac_input(ui, theme, &mut self.cfg.llm.base_url, "https://api.xiaomimimo.com/v1", 280.0, false).changed() {
                                 let _ = self.cfg.save();
                             }
                         });
@@ -2409,7 +2467,7 @@ impl NetRouteGuardV3App {
                                 self.llm_test_rx = Some(rx);
                                 thread::spawn(move || { let _ = tx.send(llm::test_connection(&c, &k)); });
                             }
-                            if ui.add(TextEdit::singleline(&mut self.llm_key_input).password(true).hint_text("sk-... 或 tp-...").desired_width(220.0)).lost_focus() {
+                            if widgets::mac_input(ui, theme, &mut self.llm_key_input, "sk-... 或 tp-...", 220.0, true).lost_focus() {
                                 let _ = self.secrets.set(KEY_LLM_API, &self.llm_key_input);
                             }
                         });
@@ -2617,7 +2675,9 @@ impl eframe::App for NetRouteGuardV3App {
                         {
                             self.trigger_sync_reload();
                         }
-                        if widgets::mac_button(ui, &theme, if self.cfg.dark_mode { "浅色" } else { "深色" }, BtnKind::Default, true).clicked() {
+                        let t_icon = if self.cfg.dark_mode { Icon::Moon } else { Icon::Sun };
+                        let t_lbl = if self.cfg.dark_mode { "浅色" } else { "深色" };
+                        if widgets::mac_button_icon(ui, &theme, t_icon, t_lbl, false).clicked() {
                             self.cfg.dark_mode = !self.cfg.dark_mode;
                             let _ = self.cfg.save();
                         }
@@ -2660,6 +2720,12 @@ impl eframe::App for NetRouteGuardV3App {
 }
 
 fn main() -> eframe::Result<()> {
+    // Enforce single running instance without running on_exit cleanup on duplicate launch
+    let Some(_instance_guard) = single_instance::SingleInstanceGuard::acquire(single_instance::MUTEX_NAME) else {
+        single_instance::focus_existing_window();
+        return Ok(());
+    };
+
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1260.0, 820.0])
@@ -2669,7 +2735,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
-        "NetRouteGuard v3.1 — TUN 双 Dock 分流管理",
+        "NetRouteGuard v3.2 — TUN 双 Dock 分流管理",
         options,
         Box::new(|cc| Ok(Box::new(NetRouteGuardV3App::new(cc)))),
     )

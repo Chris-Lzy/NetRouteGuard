@@ -92,17 +92,17 @@ impl Theme {
             text_muted: Color32::from_rgb(124, 124, 130),      // #7C7C82
             divider: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
             blue: Color32::from_rgb(10, 132, 255),             // #0A84FF
-            blue_soft: Color32::from_rgba_unmultiplied(10, 132, 255, 52),
+            blue_soft: Color32::from_rgb(24, 48, 78),          // opaque avoids glow gamma washout
             green: Color32::from_rgb(76, 217, 100),            // #4CD964
-            green_soft: Color32::from_rgba_unmultiplied(48, 209, 88, 34),
-            green_border: Color32::from_rgba_unmultiplied(48, 209, 88, 66),
+            green_soft: Color32::from_rgb(23, 52, 34),
+            green_border: Color32::from_rgb(44, 96, 62),
             red: Color32::from_rgb(255, 123, 114),             // #FF7B72
             red_dot: Color32::from_rgb(255, 69, 58),           // #FF453A
-            red_soft: Color32::from_rgba_unmultiplied(255, 69, 58, 42),
-            red_soft_strong: Color32::from_rgba_unmultiplied(255, 69, 58, 62),
-            red_border: Color32::from_rgba_unmultiplied(255, 69, 58, 96),
+            red_soft: Color32::from_rgb(56, 29, 31),
+            red_soft_strong: Color32::from_rgb(74, 34, 37),
+            red_border: Color32::from_rgb(122, 49, 52),
             amber: Color32::from_rgb(255, 179, 64),            // #FFB340
-            amber_soft: Color32::from_rgba_unmultiplied(255, 159, 10, 36),
+            amber_soft: Color32::from_rgb(58, 42, 20),
             orange: Color32::from_rgb(255, 159, 10),
             seg_bg: Color32::from_rgba_unmultiplied(118, 118, 128, 72),
         }
@@ -206,6 +206,26 @@ pub fn setup_fonts_and_style(ctx: &egui::Context, dark: bool) {
         }
     }
 
+    let emoji_candidates = [r"C:\Windows\Fonts\seguiemj.ttf"];
+    for p in emoji_candidates {
+        if let Ok(bytes) = fs::read(p) {
+            fonts
+                .font_data
+                .insert("win_emoji".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("win_emoji".to_owned());
+            fonts
+                .families
+                .entry(bold_family())
+                .or_default()
+                .push("win_emoji".to_owned());
+            break;
+        }
+    }
+
     ctx.set_fonts(fonts);
     apply_theme(ctx, dark);
 }
@@ -224,30 +244,30 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.faint_bg_color = t.subtle_bg;
     visuals.override_text_color = Some(t.text_primary);
     visuals.window_rounding = Rounding::same(12.0);
-    visuals.window_stroke = Stroke::new(1.0, t.card_border);
+    visuals.window_stroke = Stroke::new(1.0_f32, t.card_border);
 
     visuals.selection.bg_fill = t.blue_soft;
-    visuals.selection.stroke = Stroke::new(1.0, t.blue);
+    visuals.selection.stroke = Stroke::new(1.0_f32, t.blue);
 
     visuals.widgets.noninteractive.bg_fill = t.card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.divider);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t.divider);
     visuals.widgets.noninteractive.rounding = Rounding::same(7.0);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text_primary);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
 
     visuals.widgets.inactive.bg_fill = t.card;
     visuals.widgets.inactive.weak_bg_fill = t.card;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, t.card_border);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.card_border);
     visuals.widgets.inactive.rounding = Rounding::same(7.0);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text_primary);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
 
     visuals.widgets.hovered.bg_fill = t.hover_bg;
     visuals.widgets.hovered.weak_bg_fill = t.hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, t.blue);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.blue);
     visuals.widgets.hovered.rounding = Rounding::same(7.0);
 
     visuals.widgets.active.bg_fill = t.blue_soft;
     visuals.widgets.active.weak_bg_fill = t.blue_soft;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, t.blue);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, t.blue);
     visuals.widgets.active.rounding = Rounding::same(7.0);
 
     ctx.set_visuals(visuals);
