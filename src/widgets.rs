@@ -302,6 +302,59 @@ pub fn draw_toast(ctx: &egui::Context, theme: &Theme, toast: &Option<Toast>) {
     ctx.request_repaint_after(std::time::Duration::from_millis(200));
 }
 
+pub fn mac_button_full(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    kind: BtnKind,
+) -> egui::Response {
+    let width = ui.available_width().max(60.0);
+    let height = 26.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let (fill, stroke, text_color) = match kind {
+        BtnKind::Primary => {
+            let f = if resp.hovered() {
+                Color32::from_rgb(0, 102, 214)
+            } else {
+                theme.blue
+            };
+            (f, Stroke::new(1.0_f32, f), Color32::WHITE)
+        }
+        _ => {
+            let f = if resp.hovered() {
+                theme.hover_bg
+            } else {
+                theme.card
+            };
+            (f, Stroke::new(1.0_f32, theme.card_border), theme.text_primary)
+        }
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(6.0), fill);
+    p.rect_stroke(rect, Rounding::same(6.0), stroke);
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        text_color,
+    );
+    resp
+}
+
+pub fn ellipsize_text(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars <= 3 {
+        s.to_string()
+    } else {
+        let head: String = chars[..max_chars - 1].iter().collect();
+        format!("{head}…")
+    }
+}
+
 pub fn glyph_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
