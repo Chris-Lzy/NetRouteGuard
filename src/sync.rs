@@ -395,8 +395,11 @@ mod tests {
             sync_all_subs: true,
             auto_direct_lan_and_cn: true,
             auto_off_on_exit: true,
+            auto_restart_clash_on_sync: true,
+            autostart_enabled: true,
             auto_check_update: true,
             dark_mode: false,
+            core: Default::default(),
             llm: Default::default(),
             sync: Default::default(),
         };

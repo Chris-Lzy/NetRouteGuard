@@ -1,25 +1,45 @@
 use crate::config_v3::{ConfigV3, RouteRule};
+use crate::subscriptions::SubscriptionStore;
 use serde::{Deserialize, Serialize};
-use serde_yaml_ng::Value as YamlValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 #[derive(Debug, Clone)]
 pub struct ClashSubscription {
     pub uid: String,
     pub name: String,
-    pub file: String,
-    pub rules_uid: Option<String>,
     pub is_current: bool,
     pub groups: Vec<String>,
+}
+
+impl ClashSubscription {
+    pub fn from_store(store: &SubscriptionStore) -> Vec<Self> {
+        let mut out: Vec<Self> = store
+            .items
+            .iter()
+            .map(|s| Self {
+                uid: s.uid.clone(),
+                name: s.name.clone(),
+                is_current: s.uid == store.current_uid,
+                groups: s.groups.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| b.is_current.cmp(&a.is_current).then_with(|| a.name.cmp(&b.name)));
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -28,8 +48,23 @@ pub struct MihomoStatus {
     pub endpoint_label: String,
     pub version: String,
     pub tun_enabled: bool,
+    pub mixed_port: Option<u16>,
     pub mode: String,
     pub error: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProxyGroupInfo {
+    pub name: String,
+    pub kind: String, // "Selector" | "URLTest" | "Fallback" | "LoadBalance"
+    pub now: String,
+    pub all: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProxySnapshot {
+    pub groups: Vec<ProxyGroupInfo>,
+    pub delays: HashMap<String, Option<u32>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,8 +95,10 @@ pub struct RawConnMeta {
     pub process_path: String,
     #[serde(default)]
     pub process: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub network: String,
+    #[allow(dead_code)]
     #[serde(default, rename = "destinationPort")]
     pub destination_port: String,
 }
@@ -88,6 +125,7 @@ pub struct TrafficCompareRow {
     pub glyph: String,
     pub note: String,
     pub cfg_mode: String, // "proxy" | "direct" | "unset"
+    #[allow(dead_code)]
     pub cfg_slot: String,
     pub cfg_label: String,
     pub live_mode: String, // "proxy" | "direct" | "mixed" | "idle"
@@ -103,6 +141,7 @@ pub struct TrafficCompareRow {
     pub geo_label: String,
     pub recommended_fix_mode: String,
     pub recommended_fix_slot: String,
+    #[allow(dead_code)]
     pub recommended_fix_label: String,
 }
 
@@ -111,56 +150,35 @@ struct ReloadBody {
     path: String,
 }
 
+/// Read-only location of Clash Verge Rev user data (used only for one-click migration / Geo copy).
 pub fn clash_verge_dir() -> PathBuf {
     let appdata = std::env::var("APPDATA").unwrap_or_default();
     PathBuf::from(appdata).join("io.github.clash-verge-rev.clash-verge-rev")
 }
 
-fn read_controller_config() -> (Option<String>, Option<String>) {
-    let cfg_path = clash_verge_dir().join("config.yaml");
-    let Ok(text) = fs::read_to_string(cfg_path) else {
-        return (None, None);
+pub fn is_external_clash_verge_running() -> bool {
+    let Ok(out) = std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq clash-verge.exe", "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
     };
-    let Ok(val) = serde_yaml_ng::from_str::<YamlValue>(&text) else {
-        return (None, None);
-    };
-    let tcp = val
-        .get("external-controller")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let secret = val
-        .get("secret")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    (tcp, secret)
+    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    text.contains("\"clash-verge.exe\"")
 }
 
-pub fn discover_mihomo_pipes() -> Vec<String> {
-    let mut pipes = Vec::new();
-    if let Ok(entries) = fs::read_dir(r"\\.\pipe\") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let lower = name.to_lowercase();
-            if lower.starts_with("verge-mihomo-") || lower.contains("mihomo") {
-                pipes.push(format!(r"\\.\pipe\{name}"));
-            }
+pub fn url_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
         }
     }
-    pipes.sort_by(|a, b| {
-        let score = |s: &str| {
-            if s.contains("production") {
-                0
-            } else if s.contains("sidecar") {
-                1
-            } else {
-                2
-            }
-        };
-        score(a).cmp(&score(b)).then_with(|| a.cmp(b))
-    });
-    pipes
+    out
 }
 
 fn open_pipe_file(pipe_path: &str) -> Result<File, String> {
@@ -180,7 +198,7 @@ fn open_pipe_file(pipe_path: &str) -> Result<File, String> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(format!("无法打开命名管道 {pipe_path}"));
+        return Err(format!("内嵌 Mihomo 管道未就绪 ({pipe_path})"));
     }
     Ok(unsafe { File::from_raw_handle(handle as _) })
 }
@@ -226,9 +244,10 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_lowercase().contains("transfer-encoding:") && l.to_lowercase().contains("chunked"));
+    let is_chunked = head.lines().any(|l| {
+        let low = l.to_lowercase();
+        low.contains("transfer-encoding:") && low.contains("chunked")
+    });
     let body = if is_chunked {
         decode_chunked(body_raw)
     } else {
@@ -242,17 +261,9 @@ fn http_request_over_stream<S: Read + Write>(
     method: &str,
     path: &str,
     body: Option<&str>,
-    secret: Option<&str>,
 ) -> Result<(u16, String), String> {
     let payload = body.unwrap_or("");
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-    );
-    if let Some(sec) = secret {
-        if !sec.is_empty() {
-            req.push_str(&format!("Authorization: Bearer {sec}\r\n"));
-        }
-    }
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     if !payload.is_empty() {
         req.push_str("Content-Type: application/json\r\n");
         req.push_str(&format!("Content-Length: {}\r\n", payload.as_bytes().len()));
@@ -285,42 +296,13 @@ fn http_request_over_stream<S: Read + Write>(
     parse_http_response(&buf)
 }
 
+/// Talk exclusively to NetRouteGuard's own isolated embedded Mihomo named pipe.
 fn mihomo_request(method: &str, path: &str, body: Option<&str>) -> Result<(String, u16, String), String> {
-    let (tcp_addr, secret) = read_controller_config();
-    let mut last_err = String::new();
-
-    for pipe in discover_mihomo_pipes() {
-        match open_pipe_file(&pipe) {
-            Ok(mut f) => match http_request_over_stream(&mut f, method, path, body, secret.as_deref()) {
-                Ok((code, resp)) => {
-                    let short = pipe.rsplit('\\').next().unwrap_or(&pipe).to_string();
-                    return Ok((short, code, resp));
-                }
-                Err(e) => last_err = e,
-            },
-            Err(e) => last_err = e,
-        }
-    }
-
-    if let Some(addr) = tcp_addr {
-        if let Ok(sock_addr) = addr.parse() {
-            if let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800)) {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(1800)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
-                if let Ok((code, resp)) =
-                    http_request_over_stream(&mut stream, method, path, body, secret.as_deref())
-                {
-                    return Ok((addr, code, resp));
-                }
-            }
-        }
-    }
-
-    Err(if last_err.is_empty() {
-        "未检测到运行中的 Mihomo 命名管道或控制端口".to_string()
-    } else {
-        last_err
-    })
+    let pipe = crate::core_engine::nrg_pipe_path();
+    let mut f = open_pipe_file(&pipe)?;
+    let (code, resp) = http_request_over_stream(&mut f, method, path, body)?;
+    let short = pipe.rsplit('\\').next().unwrap_or(&pipe).to_string();
+    Ok((short, code, resp))
 }
 
 pub fn fetch_status() -> MihomoStatus {
@@ -329,9 +311,10 @@ pub fn fetch_status() -> MihomoStatus {
         Err(e) => {
             return MihomoStatus {
                 connected: false,
-                endpoint_label: "未连接".to_string(),
+                endpoint_label: "未启动".to_string(),
                 version: String::new(),
                 tun_enabled: false,
+                mixed_port: None,
                 mode: String::new(),
                 error: e,
             };
@@ -343,6 +326,7 @@ pub fn fetch_status() -> MihomoStatus {
             endpoint_label: endpoint,
             version: String::new(),
             tun_enabled: false,
+            mixed_port: None,
             mode: String::new(),
             error: format!("HTTP {code}"),
         };
@@ -352,7 +336,7 @@ pub fn fetch_status() -> MihomoStatus {
         .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string()))
         .unwrap_or_default();
 
-    let (tun_enabled, mode) = match mihomo_request("GET", "/configs", None) {
+    let (tun_enabled, mixed_port, mode) = match mihomo_request("GET", "/configs", None) {
         Ok((_, 200, cfg_body)) => {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&cfg_body) {
                 let tun = v
@@ -360,17 +344,22 @@ pub fn fetch_status() -> MihomoStatus {
                     .and_then(|t| t.get("enable"))
                     .and_then(|e| e.as_bool())
                     .unwrap_or(false);
+                let mp = v
+                    .get("mixed-port")
+                    .and_then(|p| p.as_u64())
+                    .filter(|&p| (1..=65535).contains(&p))
+                    .map(|p| p as u16);
                 let mode = v
                     .get("mode")
                     .and_then(|m| m.as_str())
                     .unwrap_or("rule")
                     .to_string();
-                (tun, mode)
+                (tun, mp, mode)
             } else {
-                (false, String::new())
+                (false, None, String::new())
             }
         }
-        _ => (false, String::new()),
+        _ => (false, None, String::new()),
     };
 
     MihomoStatus {
@@ -378,9 +367,216 @@ pub fn fetch_status() -> MihomoStatus {
         endpoint_label: endpoint,
         version,
         tun_enabled,
+        mixed_port,
         mode,
         error: String::new(),
     }
+}
+
+pub fn query_live_tun_enabled() -> Option<bool> {
+    let (_, code, body) = mihomo_request("GET", "/configs", None).ok()?;
+    if code != 200 {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("tun").and_then(|t| t.get("enable")).and_then(|e| e.as_bool()))
+}
+
+pub fn reload_runtime_config(runtime_path: &Path) -> Result<(), String> {
+    let payload = serde_json::to_string(&ReloadBody {
+        path: runtime_path.to_string_lossy().to_string(),
+    })
+    .unwrap_or_default();
+    let (_ep, code, body) = mihomo_request("PUT", "/configs?force=true", Some(&payload))?;
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("热重载 Mihomo 失败（HTTP {code}）: {body}"))
+    }
+}
+
+pub fn set_mode(mode: &str) -> Result<(), String> {
+    let clean = match mode {
+        "global" | "direct" | "rule" => mode,
+        _ => return Err(format!("不支持的代理模式：{mode}")),
+    };
+    let body = format!("{{\"mode\":\"{clean}\"}}");
+    let (_ep, code, resp) = mihomo_request("PATCH", "/configs", Some(&body))?;
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("切换代理模式失败（HTTP {code}）: {resp}"))
+    }
+}
+
+pub fn set_tun_enabled(enable: bool) -> Result<String, String> {
+    let body = format!("{{\"tun\":{{\"enable\":{enable}}}}}");
+    let (ep, code, resp) = mihomo_request("PATCH", "/configs", Some(&body))?;
+    if !(200..300).contains(&code) {
+        return Err(format!("切换 TUN 失败（HTTP {code}）: {resp}"));
+    }
+    let mut verified = None;
+    for attempt in 0..8 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if let Some(cur) = query_live_tun_enabled() {
+            verified = Some(cur);
+            if cur == enable {
+                return Ok(format!(
+                    "已通过 {ep} {} TUN",
+                    if enable { "开启" } else { "关闭" }
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "已下发 TUN={} 请求，但回读仍为 {:?}",
+        enable, verified
+    ))
+}
+
+pub fn set_system_proxy_with_port(enable: bool, port: u16, bypass: &str) -> Result<String, String> {
+    let mut wininet = crate::core::get_wininet_proxy();
+    wininet.proxy_enable = enable;
+    if enable {
+        let p = if port == 0 { 7892 } else { port };
+        wininet.proxy_server = format!("127.0.0.1:{p}");
+        let bp = bypass.trim();
+        if !bp.is_empty() {
+            wininet.proxy_override = bp.to_string();
+        } else if wininet.proxy_override.trim().is_empty() {
+            wininet.proxy_override =
+                "localhost;127.*;192.168.*;10.*;172.16.*;*.local;<local>".to_string();
+        }
+    }
+    crate::core::set_wininet_proxy(&wininet, false)?;
+    let actual = get_system_proxy_enabled();
+    if actual != enable {
+        return Err(format!("写入系统代理={enable} 后回读仍为 {actual}"));
+    }
+    Ok(if enable {
+        format!("127.0.0.1:{port}")
+    } else {
+        "已关闭".to_string()
+    })
+}
+
+pub fn get_system_proxy_enabled() -> bool {
+    crate::core::get_wininet_proxy().proxy_enable
+}
+
+pub fn is_system_proxy_pointing_to(port: u16) -> bool {
+    let w = crate::core::get_wininet_proxy();
+    w.proxy_enable && w.proxy_server.trim() == format!("127.0.0.1:{port}")
+}
+
+pub fn parse_proxies_snapshot(body: &str) -> Result<ProxySnapshot, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("解析 /proxies 响应失败: {e}"))?;
+    let Some(map) = val.get("proxies").and_then(|v| v.as_object()) else {
+        return Ok(ProxySnapshot::default());
+    };
+    let mut groups = Vec::new();
+    let mut delays = HashMap::new();
+
+    for (name, item) in map {
+        let kind = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let last_delay = item
+            .get("history")
+            .and_then(|h| h.as_array())
+            .and_then(|arr| arr.last())
+            .and_then(|e| e.get("delay"))
+            .and_then(|d| d.as_u64())
+            .filter(|&d| d > 0)
+            .map(|d| d as u32);
+        delays.insert(name.clone(), last_delay);
+
+        if matches!(
+            kind.as_str(),
+            "Selector" | "URLTest" | "Fallback" | "LoadBalance"
+        ) {
+            let now = item
+                .get("now")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let all = item
+                .get("all")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            groups.push(ProxyGroupInfo {
+                name: name.clone(),
+                kind,
+                now,
+                all,
+            });
+        }
+    }
+
+    groups.sort_by(|a, b| {
+        let rank = |g: &ProxyGroupInfo| {
+            if g.name == "GLOBAL" {
+                2
+            } else if g.kind == "Selector" {
+                0
+            } else {
+                1
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(ProxySnapshot { groups, delays })
+}
+
+pub fn fetch_proxies() -> Result<ProxySnapshot, String> {
+    let (_ep, code, body) = mihomo_request("GET", "/proxies", None)?;
+    if code != 200 {
+        return Err(format!("读取 /proxies 失败：HTTP {code}"));
+    }
+    parse_proxies_snapshot(&body)
+}
+
+pub fn select_proxy(group: &str, node: &str) -> Result<(), String> {
+    let path = format!("/proxies/{}", url_encode_segment(group));
+    let body = serde_json::json!({ "name": node }).to_string();
+    let (_ep, code, resp) = mihomo_request("PUT", &path, Some(&body))?;
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("切换节点失败（HTTP {code}）: {resp}"))
+    }
+}
+
+pub fn test_proxy_delay(name: &str, test_url: &str, timeout_ms: u32) -> Result<u32, String> {
+    let enc_name = url_encode_segment(name);
+    let enc_url = url_encode_segment(if test_url.trim().is_empty() {
+        "https://www.gstatic.com/generate_204"
+    } else {
+        test_url.trim()
+    });
+    let path = format!("/proxies/{enc_name}/delay?timeout={timeout_ms}&url={enc_url}");
+    let (_ep, code, body) = mihomo_request("GET", &path, None)?;
+    if code != 200 {
+        return Err(format!("测速失败（HTTP {code}）"));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("解析测速结果失败: {e}"))?;
+    val.get("delay")
+        .and_then(|d| d.as_u64())
+        .map(|d| d as u32)
+        .ok_or_else(|| "节点超时或不可达".to_string())
 }
 
 pub fn fetch_connections() -> Result<Vec<RawConnection>, String> {
@@ -408,7 +604,7 @@ pub fn close_connections(ids: &[String]) -> usize {
         if id.trim().is_empty() {
             continue;
         }
-        let path = format!("/connections/{}", id.trim());
+        let path = format!("/connections/{}", url_encode_segment(id.trim()));
         if let Ok((_, code, _)) = mihomo_request("DELETE", &path, None) {
             if (200..300).contains(&code) {
                 closed += 1;
@@ -418,76 +614,7 @@ pub fn close_connections(ids: &[String]) -> usize {
     closed
 }
 
-pub fn get_mixed_port() -> u16 {
-    let cfg_path = clash_verge_dir().join("config.yaml");
-    if let Ok(text) = fs::read_to_string(cfg_path) {
-        if let Ok(val) = serde_yaml_ng::from_str::<YamlValue>(&text) {
-            if let Some(p) = val.get("mixed-port").and_then(|v| v.as_u64()) {
-                if (1..=65535).contains(&p) {
-                    return p as u16;
-                }
-            }
-        }
-    }
-    7897
-}
-
-pub fn set_tun_enabled(enable: bool) -> Result<String, String> {
-    let body = format!("{{\"tun\":{{\"enable\":{enable}}}}}");
-    let (ep, code, resp) = mihomo_request("PATCH", "/configs", Some(&body))?;
-    if (200..300).contains(&code) {
-        Ok(format!("已通过 {ep} {} TUN", if enable { "开启" } else { "关闭" }))
-    } else {
-        Err(format!("切换 TUN 失败（HTTP {code}）: {resp}"))
-    }
-}
-
-pub fn set_system_proxy_enabled(enable: bool) -> Result<String, String> {
-    let port = get_mixed_port();
-    let mut wininet = crate::core::get_wininet_proxy();
-    wininet.proxy_enable = enable;
-    if enable {
-        wininet.proxy_server = format!("127.0.0.1:{port}");
-        if wininet.proxy_override.trim().is_empty() {
-            wininet.proxy_override = "localhost;127.*;192.168.*;10.*;172.16.*;*.local;<local>".to_string();
-        }
-    }
-    crate::core::set_wininet_proxy(&wininet, false)?;
-    Ok(if enable {
-        format!("127.0.0.1:{port}")
-    } else {
-        "已关闭".to_string()
-    })
-}
-
-pub fn get_system_proxy_enabled() -> bool {
-    crate::core::get_wininet_proxy().proxy_enable
-}
-
-/// Linked toggle: turning TUN ON also enables Windows system proxy; OFF disables both.
-pub fn set_linked_tun_and_proxy(enable: bool) -> Result<String, String> {
-    let sys_res = set_system_proxy_enabled(enable);
-    let tun_res = set_tun_enabled(enable);
-    match (tun_res, sys_res) {
-        (Ok(_), Ok(addr)) => {
-            if enable {
-                Ok(format!("已一键开启 TUN 与系统代理（{addr}）"))
-            } else {
-                Ok("已关闭 TUN 与系统代理".to_string())
-            }
-        }
-        (Err(te), Ok(_)) => Err(format!("系统代理已{}，但 TUN 切换失败：{te}", if enable { "开启" } else { "关闭" })),
-        (Ok(_), Err(se)) => Err(format!("TUN 已{}，但系统代理切换失败：{se}", if enable { "开启" } else { "关闭" })),
-        (Err(te), Err(se)) => Err(format!("TUN 与系统代理切换均失败：{te} / {se}")),
-    }
-}
-
-/// Synchronous best-effort cleanup when exiting NetRouteGuard.
-pub fn shutdown_cleanup_sync() {
-    let _ = set_system_proxy_enabled(false);
-    let _ = set_tun_enabled(false);
-}
-
+#[allow(dead_code)]
 pub fn open_clash_verge() -> Result<String, String> {
     let candidates = [
         r"C:\Program Files\Clash Verge\clash-verge.exe".to_string(),
@@ -496,122 +623,16 @@ pub fn open_clash_verge() -> Result<String, String> {
             .map(|d| format!(r"{d}\Programs\Clash Verge\clash-verge.exe"))
             .unwrap_or_default(),
     ];
-    for path in candidates {
-        if !path.is_empty() && Path::new(&path).exists() {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            std::process::Command::new(&path)
+    for p in candidates {
+        if !p.is_empty() && Path::new(&p).exists() {
+            std::process::Command::new(&p)
                 .creation_flags(DETACHED_PROCESS)
                 .spawn()
                 .map_err(|e| format!("启动 Clash Verge 失败: {e}"))?;
-            return Ok("已启动 / 唤醒 Clash Verge".to_string());
+            return Ok("已启动 Clash Verge".to_string());
         }
     }
-    Err("未找到 Clash Verge 安装路径（默认 C:\\Program Files\\Clash Verge\\clash-verge.exe）".to_string())
-}
-
-fn parse_groups_from_yaml_file(path: &Path) -> Vec<String> {
-    let mut groups = vec!["DIRECT".to_string()];
-    let Ok(text) = fs::read_to_string(path) else {
-        return groups;
-    };
-    let mut seen = HashSet::new();
-    seen.insert("DIRECT".to_string());
-
-    if let Ok(val) = serde_yaml_ng::from_str::<YamlValue>(&text) {
-        if let Some(seq) = val.get("proxy-groups").and_then(|v| v.as_sequence()) {
-            for item in seq {
-                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                    let n = name.trim().to_string();
-                    if !n.is_empty() && seen.insert(n.clone()) {
-                        groups.push(n);
-                    }
-                }
-            }
-        }
-        if groups.len() > 1 {
-            return groups;
-        }
-    }
-
-    // Fallback line-based extraction for profiles with non-standard YAML quoting
-    let mut in_pg = false;
-    for line in text.lines() {
-        if line.starts_with("proxy-groups:") {
-            in_pg = true;
-            continue;
-        }
-        if in_pg && line.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
-            break;
-        }
-        if !in_pg {
-            continue;
-        }
-        if let Some(idx) = line.find("name:") {
-            let rest = line[idx + 5..].trim();
-            let raw = rest.split(',').next().unwrap_or(rest).trim();
-            let name = raw.trim_matches(['"', '\'', '}', ' ']).to_string();
-            if !name.is_empty() && seen.insert(name.clone()) {
-                groups.push(name);
-            }
-        }
-    }
-    groups
-}
-
-pub fn load_subscriptions() -> Vec<ClashSubscription> {
-    let dir = clash_verge_dir();
-    let profiles_path = dir.join("profiles.yaml");
-    let Ok(text) = fs::read_to_string(&profiles_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_yaml_ng::from_str::<YamlValue>(&text) else {
-        return Vec::new();
-    };
-    let current_uid = val
-        .get("current")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let mut subs = Vec::new();
-    if let Some(items) = val.get("items").and_then(|v| v.as_sequence()) {
-        for item in items {
-            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if kind != "remote" && kind != "local" {
-                continue;
-            }
-            let uid = item.get("uid").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let file = item.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if uid.is_empty() || file.is_empty() {
-                continue;
-            }
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| uid.clone());
-            let rules_uid = item
-                .get("option")
-                .and_then(|o| o.get("rules"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let groups = parse_groups_from_yaml_file(&dir.join("profiles").join(&file));
-            subs.push(ClashSubscription {
-                is_current: uid == current_uid,
-                uid,
-                name,
-                file,
-                rules_uid,
-                groups,
-            });
-        }
-    }
-
-    // Current subscription first
-    subs.sort_by(|a, b| b.is_current.cmp(&a.is_current).then_with(|| a.name.cmp(&b.name)));
-    subs
+    Err("未找到 Clash Verge 安装路径".to_string())
 }
 
 /// Auto-fill sensible default proxy group mappings for any unmapped subscription UID.
@@ -687,6 +708,8 @@ pub fn build_managed_rules(cfg: &ConfigV3, sub_uid: &str) -> Vec<String> {
         "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_string(),
         "DOMAIN-SUFFIX,local,DIRECT".to_string(),
         "DOMAIN-SUFFIX,lan,DIRECT".to_string(),
+        "PROCESS-NAME,NetRouteGuard.exe,DIRECT".to_string(),
+        "PROCESS-NAME,mihomo.exe,DIRECT".to_string(),
         "PROCESS-NAME,clash-verge.exe,DIRECT".to_string(),
         "PROCESS-NAME,verge-mihomo.exe,DIRECT".to_string(),
         "PROCESS-NAME,clash-verge-service.exe,DIRECT".to_string(),
@@ -711,126 +734,11 @@ pub fn build_managed_rules(cfg: &ConfigV3, sub_uid: &str) -> Vec<String> {
 }
 
 pub fn build_yaml_preview(cfg: &ConfigV3, sub_uid: &str) -> String {
-    let mut out = vec!["prepend:".to_string()];
+    let mut out = vec!["rules:".to_string()];
     for line in build_managed_rules(cfg, sub_uid) {
         out.push(format!("  - '{line}'"));
     }
-    out.push("append: []".to_string());
-    out.push("delete: []".to_string());
     out.join("\n")
-}
-
-fn write_override_yaml(path: &Path, rules: &[String]) -> Result<(), String> {
-    if path.exists() {
-        let bak_dir = crate::core::backup_dir();
-        let _ = fs::create_dir_all(&bak_dir);
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("rules.yaml");
-        let _ = fs::copy(path, bak_dir.join(format!("clash_{fname}.bak")));
-    }
-    let mut content = String::from("prepend:\n");
-    content.push_str("  # BEGIN NetRouteGuard v3 (自动生成，请勿手动编辑区块内条目)\n");
-    for r in rules {
-        content.push_str(&format!("  - '{}'\n", r.replace('\'', "''")));
-    }
-    content.push_str("  # END NetRouteGuard v3\n");
-    content.push_str("append: []\ndelete: []\n");
-    fs::write(path, content).map_err(|e| format!("写入规则覆写文件 {} 失败: {e}", path.display()))
-}
-
-fn patch_runtime_clash_yaml(clash_yaml: &Path, managed_rules: &[String]) -> Result<(), String> {
-    let text = fs::read_to_string(clash_yaml)
-        .map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
-    let bak_dir = crate::core::backup_dir();
-    let _ = fs::create_dir_all(&bak_dir);
-    let _ = fs::copy(clash_yaml, bak_dir.join("clash-verge.yaml.bak"));
-
-    let begin_mark = "  # BEGIN NetRouteGuard v3";
-    let end_mark = "  # END NetRouteGuard v3";
-
-    // Remove previous managed block if present
-    let mut cleaned = String::with_capacity(text.len());
-    let mut skipping = false;
-    for line in text.lines() {
-        if line.starts_with(begin_mark) {
-            skipping = true;
-            continue;
-        }
-        if skipping {
-            if line.starts_with(end_mark) {
-                skipping = false;
-            }
-            continue;
-        }
-        cleaned.push_str(line);
-        cleaned.push('\n');
-    }
-
-    let mut block = String::new();
-    block.push_str(&format!("{begin_mark}\n"));
-    for r in managed_rules {
-        block.push_str(&format!("  - '{}'\n", r.replace('\'', "''")));
-    }
-    block.push_str(&format!("{end_mark}\n"));
-
-    let updated = if let Some(idx) = cleaned.find("rules:\n") {
-        let insert_at = idx + "rules:\n".len();
-        format!("{}{}{}", &cleaned[..insert_at], block, &cleaned[insert_at..])
-    } else if let Some(idx) = cleaned.find("rules:\r\n") {
-        let insert_at = idx + "rules:\r\n".len();
-        format!("{}{}{}", &cleaned[..insert_at], block, &cleaned[insert_at..])
-    } else {
-        return Err("clash-verge.yaml 中未找到 rules: 段落".to_string());
-    };
-
-    fs::write(clash_yaml, updated).map_err(|e| format!("更新 clash-verge.yaml 失败: {e}"))
-}
-
-pub fn sync_rules_and_reload(cfg: &ConfigV3, subs: &[ClashSubscription]) -> Result<String, String> {
-    if subs.is_empty() {
-        return Err("未检测到 Clash Verge 订阅配置".to_string());
-    }
-    let dir = clash_verge_dir();
-    let mut written_count = 0usize;
-    let mut current_rules = Vec::new();
-
-    for sub in subs {
-        if !cfg.sync_all_subs && !sub.is_current {
-            continue;
-        }
-        let managed = build_managed_rules(cfg, &sub.uid);
-        if sub.is_current {
-            current_rules = managed.clone();
-        }
-        if let Some(ref rules_uid) = sub.rules_uid {
-            let override_path = dir.join("profiles").join(format!("{rules_uid}.yaml"));
-            write_override_yaml(&override_path, &managed)?;
-            written_count += 1;
-        }
-    }
-
-    let clash_yaml = dir.join("clash-verge.yaml");
-    if clash_yaml.exists() && !current_rules.is_empty() {
-        patch_runtime_clash_yaml(&clash_yaml, &current_rules)?;
-        let payload = serde_json::to_string(&ReloadBody {
-            path: clash_yaml.to_string_lossy().to_string(),
-        })
-        .unwrap_or_default();
-        match mihomo_request("PUT", "/configs?force=true", Some(&payload)) {
-            Ok((ep, code, _)) if (200..300).contains(&code) => {
-                return Ok(format!(
-                    "已同步 {written_count} 个订阅覆写并通过 {ep} 热重载 Mihomo"
-                ));
-            }
-            Ok((_ep, code, body)) => {
-                return Err(format!("已写入覆写文件，但 Mihomo 热重载返回 HTTP {code}: {body}"));
-            }
-            Err(e) => {
-                return Err(format!("已写入覆写文件，但连接 Mihomo 重载失败: {e}"));
-            }
-        }
-    }
-
-    Ok(format!("已同步 {written_count} 个订阅覆写文件"))
 }
 
 pub fn aggregate_live_apps(conns: &[RawConnection]) -> HashMap<String, AppLiveSummary> {
@@ -870,7 +778,10 @@ pub fn aggregate_live_apps(conns: &[RawConnection]) -> HashMap<String, AppLiveSu
         } else {
             entry.proxy_count += 1;
         }
-        if !c.metadata.host.is_empty() && !entry.domains.contains(&c.metadata.host) && entry.domains.len() < 8 {
+        if !c.metadata.host.is_empty()
+            && !entry.domains.contains(&c.metadata.host)
+            && entry.domains.len() < 8
+        {
             entry.domains.push(c.metadata.host.clone());
         }
         if !c.metadata.destination_ip.is_empty()
@@ -909,7 +820,11 @@ fn glyph_of(name: &str) -> String {
     let stem = name.trim_end_matches(".exe").trim_end_matches(".EXE");
     let chars: Vec<char> = stem.chars().filter(|c| c.is_alphanumeric()).collect();
     if chars.len() >= 2 {
-        format!("{}{}", chars[0].to_ascii_uppercase(), chars[1].to_ascii_uppercase())
+        format!(
+            "{}{}",
+            chars[0].to_ascii_uppercase(),
+            chars[1].to_ascii_uppercase()
+        )
     } else if chars.len() == 1 {
         chars[0].to_ascii_uppercase().to_string()
     } else {
@@ -940,7 +855,7 @@ pub fn build_traffic_compare(
     let mut diff_rows = Vec::new();
 
     for key in keys {
-        if crate::core::is_proxy_client_process(&key) {
+        if crate::core::is_proxy_client_process(&key) || key == "netrouteguard.exe" {
             continue;
         }
         let live = live_map.get(&key);
@@ -984,7 +899,10 @@ pub fn build_traffic_compare(
                     let lbl = if rule.map(|r| r.mode == "proxy").unwrap_or(false) {
                         format!("代理 · {}", cfg.slot_name(&cfg_slot))
                     } else {
-                        format!("代理（{}）", l.sample_chain.split(" ← ").last().unwrap_or(&grp))
+                        format!(
+                            "代理（{}）",
+                            l.sample_chain.split(" ← ").last().unwrap_or(&grp)
+                        )
                     };
                     (
                         "proxy".to_string(),
@@ -992,7 +910,11 @@ pub fn build_traffic_compare(
                         format!("{} 条连接走代理", l.proxy_count),
                         l.domains.clone(),
                         l.ips.clone(),
-                        format!("{} ↑ / {} ↓", format_bytes(l.upload), format_bytes(l.download)),
+                        format!(
+                            "{} ↑ / {} ↓",
+                            format_bytes(l.upload),
+                            format_bytes(l.download)
+                        ),
                         l.sample_rule.clone(),
                         l.conn_ids.clone(),
                     )
@@ -1003,7 +925,11 @@ pub fn build_traffic_compare(
                     format!("{} 条连接直连", l.direct_count),
                     l.domains.clone(),
                     l.ips.clone(),
-                    format!("{} ↑ / {} ↓", format_bytes(l.upload), format_bytes(l.download)),
+                    format!(
+                        "{} ↑ / {} ↓",
+                        format_bytes(l.upload),
+                        format_bytes(l.download)
+                    ),
                     l.sample_rule.clone(),
                     l.conn_ids.clone(),
                 ),
@@ -1013,7 +939,11 @@ pub fn build_traffic_compare(
                     format!("{} 条代理 · {} 条直连", l.proxy_count, l.direct_count),
                     l.domains.clone(),
                     l.ips.clone(),
-                    format!("{} ↑ / {} ↓", format_bytes(l.upload), format_bytes(l.download)),
+                    format!(
+                        "{} ↑ / {} ↓",
+                        format_bytes(l.upload),
+                        format_bytes(l.download)
+                    ),
                     l.sample_rule.clone(),
                     l.conn_ids.clone(),
                 ),
@@ -1029,7 +959,6 @@ pub fn build_traffic_compare(
                 ),
             };
 
-        // Evaluate destination geo summary from LAN check + background geo cache
         let mut has_lan = false;
         let mut has_cn = false;
         let mut has_overseas = false;
@@ -1056,9 +985,23 @@ pub fn build_traffic_compare(
         let (geo_region, geo_label) = if has_overseas && (has_cn || has_lan) {
             ("overseas".to_string(), "混合（含海外）".to_string())
         } else if has_overseas {
-            ("overseas".to_string(), if sample_loc.is_empty() { "海外".to_string() } else { sample_loc })
+            (
+                "overseas".to_string(),
+                if sample_loc.is_empty() {
+                    "海外".to_string()
+                } else {
+                    sample_loc
+                },
+            )
         } else if has_cn {
-            ("china".to_string(), if sample_loc.is_empty() { "中国大陆".to_string() } else { sample_loc })
+            (
+                "china".to_string(),
+                if sample_loc.is_empty() {
+                    "中国大陆".to_string()
+                } else {
+                    sample_loc
+                },
+            )
         } else if has_lan {
             ("lan".to_string(), "局域网 / 内网".to_string())
         } else if domains.is_empty() && ips.is_empty() {
@@ -1079,9 +1022,17 @@ pub fn build_traffic_compare(
         };
 
         let (rec_mode, rec_slot, rec_label) = if cfg_mode == "proxy" {
-            ("proxy".to_string(), cfg_slot.clone(), format!("按规则修正（{}）", cfg.slot_name(&cfg_slot)))
+            (
+                "proxy".to_string(),
+                cfg_slot.clone(),
+                format!("按规则修正（{}）", cfg.slot_name(&cfg_slot)),
+            )
         } else if auto_direct_eligible {
-            ("direct".to_string(), "direct".to_string(), "属地国内/局域网 · 默认直连".to_string())
+            (
+                "direct".to_string(),
+                "direct".to_string(),
+                "属地国内/局域网 · 默认直连".to_string(),
+            )
         } else if live_mode == "proxy" {
             let slot = if app_name.to_lowercase().contains("chatgpt")
                 || app_name.to_lowercase().contains("codex")
@@ -1091,13 +1042,27 @@ pub fn build_traffic_compare(
             } else {
                 "default"
             };
-            ("proxy".to_string(), slot.to_string(), format!("以实际为准：{}", cfg.slot_name(slot)))
+            (
+                "proxy".to_string(),
+                slot.to_string(),
+                format!("以实际为准：{}", cfg.slot_name(slot)),
+            )
         } else {
-            ("direct".to_string(), "direct".to_string(), "设为直连并对齐".to_string())
+            (
+                "direct".to_string(),
+                "direct".to_string(),
+                "设为直连并对齐".to_string(),
+            )
         };
 
         let note = rule
-            .map(|r| if r.desc.trim().is_empty() { "已配置应用规则".to_string() } else { r.desc.clone() })
+            .map(|r| {
+                if r.desc.trim().is_empty() {
+                    "已配置应用规则".to_string()
+                } else {
+                    r.desc.clone()
+                }
+            })
             .unwrap_or_else(|| {
                 if auto_direct_eligible {
                     format!("自动识别属地：{geo_label} · 默认直连")
@@ -1125,7 +1090,11 @@ pub fn build_traffic_compare(
             domains,
             ips,
             bytes_text,
-            rule_hit: if rule_hit.is_empty() { "MATCH".to_string() } else { rule_hit },
+            rule_hit: if rule_hit.is_empty() {
+                "MATCH".to_string()
+            } else {
+                rule_hit
+            },
             conn_ids,
             geo_region,
             geo_label,
@@ -1159,8 +1128,38 @@ mod tests {
     fn managed_rules_include_anti_loop_guardrails() {
         let cfg = ConfigV3::load();
         let rules = build_managed_rules(&cfg, "dummy");
-        assert!(rules.iter().any(|r| r == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"));
-        assert!(rules.iter().any(|r| r == "PROCESS-NAME,clash-verge.exe,DIRECT"));
-        assert!(rules.iter().any(|r| r == "PROCESS-NAME,verge-mihomo.exe,DIRECT"));
+        assert!(rules
+            .iter()
+            .any(|r| r == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"));
+        assert!(rules
+            .iter()
+            .any(|r| r == "PROCESS-NAME,NetRouteGuard.exe,DIRECT"));
+        assert!(rules.iter().any(|r| r == "PROCESS-NAME,mihomo.exe,DIRECT"));
+    }
+
+    #[test]
+    fn url_encode_handles_unicode_and_spaces() {
+        assert_eq!(
+            url_encode_segment("🤖 AI·住宅"),
+            "%F0%9F%A4%96%20AI%C2%B7%E4%BD%8F%E5%AE%85"
+        );
+        assert_eq!(url_encode_segment("Auto_01-US.v2~a"), "Auto_01-US.v2~a");
+    }
+
+    #[test]
+    fn parse_proxies_extracts_groups_and_delays() {
+        let body = r#"{
+          "proxies": {
+            "DIRECT": {"type": "Direct", "history": []},
+            "NodeUS": {"type": "Vmess", "history": [{"delay": 128}]},
+            "AI": {"type": "Selector", "now": "NodeUS", "all": ["NodeUS", "DIRECT"], "history": [{"delay": 95}]}
+          }
+        }"#;
+        let snap = parse_proxies_snapshot(body).unwrap();
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.groups[0].name, "AI");
+        assert_eq!(snap.groups[0].now, "NodeUS");
+        assert_eq!(snap.delays.get("NodeUS"), Some(&Some(128)));
+        assert_eq!(snap.delays.get("DIRECT"), Some(&None));
     }
 }

@@ -170,11 +170,279 @@ pub struct AppRecommendation {
     pub reason: String,
 }
 
-pub fn base_dir() -> PathBuf {
+pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Writable per-user data directory (`%APPDATA%\NetRouteGuard\`).
+/// Can be overridden by `NETROUTEGUARD_DATA_DIR` for isolated tests.
+pub fn data_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("NETROUTEGUARD_DATA_DIR") {
+        if !custom.is_empty() {
+            let p = PathBuf::from(custom);
+            let _ = fs::create_dir_all(&p);
+            return p;
+        }
+    }
+    let dir = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("NetRouteGuard"))
+        .unwrap_or_else(exe_dir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn base_dir() -> PathBuf {
+    data_dir()
+}
+
+pub fn is_installed_mode() -> bool {
+    exe_dir().join("unins000.exe").exists()
+}
+
+/// Copy legacy portable data files from `src_dir` into `data_dir()` without deleting sources.
+/// Only copies files that do not yet exist in `data_dir()` (or overwrites when `overwrite` is true).
+pub fn migrate_legacy_data_into(
+    src_dir: &Path,
+    dst_dir: &Path,
+    overwrite: bool,
+) -> Result<usize, String> {
+    if !src_dir.is_dir() {
+        return Err(format!("目录不存在：{}", src_dir.display()));
+    }
+    if src_dir.eq(dst_dir) {
+        return Ok(0);
+    }
+    let items: [(&str, &str); 4] = [
+        ("rules_v3.json", "rules_v3.json"),
+        ("geo_cache.json", "geo_cache.json"),
+        ("secrets.dpapi.json", "secrets.dpapi.json"),
+        ("backups/cloud_cache.enc.json", "backups/cloud_cache.enc.json"),
+    ];
+    let mut copied = 0usize;
+    for (src_rel, dst_rel) in items {
+        let s = src_dir.join(src_rel);
+        let d = dst_dir.join(dst_rel);
+        if !s.is_file() {
+            continue;
+        }
+        if d.exists() && !overwrite {
+            continue;
+        }
+        if let Some(parent) = d.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        fs::copy(&s, &d).map_err(|e| format!("复制 {} 失败: {e}", s.display()))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+pub fn migrate_legacy_data_from(src_dir: &Path, overwrite: bool) -> Result<usize, String> {
+    let dst = data_dir();
+    migrate_legacy_data_into(src_dir, &dst, overwrite)
+}
+
+pub fn maybe_auto_migrate_legacy_data() -> usize {
+    let dst_cfg = data_dir().join("rules_v3.json");
+    if dst_cfg.exists() {
+        return 0;
+    }
+    let exe = exe_dir();
+    if exe == data_dir() {
+        return 0;
+    }
+    migrate_legacy_data_from(&exe, false).unwrap_or(0)
+}
+
+pub const AUTOSTART_TASK_NAME: &str = "NetRouteGuard_AutoStart";
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn autostart_task_exists() -> bool {
+    let Ok(out) = Command::new("schtasks")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    out.status.success()
+}
+
+fn build_autostart_task_xml(exe_path: &str, args: &str) -> String {
+    let exe_esc = xml_escape(exe_path);
+    let args_esc = xml_escape(args);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+           <RegistrationInfo>\r\n\
+             <Description>NetRouteGuard elevated autostart (hidden to tray)</Description>\r\n\
+           </RegistrationInfo>\r\n\
+           <Triggers>\r\n\
+             <LogonTrigger>\r\n\
+               <Enabled>true</Enabled>\r\n\
+             </LogonTrigger>\r\n\
+           </Triggers>\r\n\
+           <Principals>\r\n\
+             <Principal id=\"Author\">\r\n\
+               <LogonType>InteractiveToken</LogonType>\r\n\
+               <RunLevel>HighestAvailable</RunLevel>\r\n\
+             </Principal>\r\n\
+           </Principals>\r\n\
+           <Settings>\r\n\
+             <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+             <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+             <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+             <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+             <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+             <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+             <Enabled>true</Enabled>\r\n\
+             <Hidden>false</Hidden>\r\n\
+             <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+           </Settings>\r\n\
+           <Actions Context=\"Author\">\r\n\
+             <Exec>\r\n\
+               <Command>\"{exe_esc}\"</Command>\r\n\
+               <Arguments>{args_esc}</Arguments>\r\n\
+             </Exec>\r\n\
+           </Actions>\r\n\
+         </Task>\r\n"
+    )
+}
+
+pub fn set_autostart_enabled(enable: bool) -> Result<String, String> {
+    if !enable {
+        let out = Command::new("schtasks")
+            .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("执行 schtasks 失败: {e}"))?;
+        if out.status.success() || !autostart_task_exists() {
+            return Ok("已关闭开机自启动".to_string());
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "关闭开机自启动失败（可能需要管理员权限）".to_string()
+        } else {
+            format!("关闭开机自启动失败：{err}")
+        });
+    }
+
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let exe_str = exe.to_string_lossy().to_string();
+    let xml = build_autostart_task_xml(&exe_str, "--start-hidden");
+    let xml_path = std::env::temp_dir().join("netrouteguard_autostart_task.xml");
+    // Write UTF-16LE with BOM so schtasks reliably parses Unicode usernames/paths
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(&xml_path, &bytes).map_err(|e| format!("写入计划任务配置失败: {e}"))?;
+
+    let xml_str = xml_path.to_string_lossy().to_string();
+    let out = Command::new("schtasks")
+        .args(["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", &xml_str, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = fs::remove_file(&xml_path);
+
+    let out = out.map_err(|e| format!("执行 schtasks 失败: {e}"))?;
+    if out.status.success() {
+        Ok("已开启开机自启动（提权计划任务，静默进入托盘）".to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "创建开机自启动任务失败（请以管理员权限运行后重试）".to_string()
+        } else {
+            format!("创建开机自启动任务失败：{err}")
+        })
+    }
+}
+
+pub fn relaunch_elevated(args: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let dir_w: Vec<u16> = exe_dir().as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            exe_w.as_ptr(),
+            args_w.as_ptr(),
+            dir_w.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) > 32 {
+        Ok(())
+    } else {
+        Err("管理员提权请求被取消或失败".to_string())
+    }
+}
+
+pub fn open_folder(path: &Path) {
+    let _ = fs::create_dir_all(path);
+    let _ = Command::new("explorer.exe")
+        .arg(path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn pick_folder(desc: &str) -> Option<String> {
+    let desc_esc = desc.replace('\'', "''");
+    let ps = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $d.Description = '{desc_esc}'; \
+         $d.ShowNewFolderButton = $false; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() { None } else { Some(path) }
+}
+
+pub fn pick_file(title: &str, filter: &str) -> Option<String> {
+    let t_esc = title.replace('\'', "''");
+    let f_esc = filter.replace('\'', "''");
+    let ps = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Title = '{t_esc}'; \
+         $d.Filter = '{f_esc}'; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() { None } else { Some(path) }
 }
 
 pub fn config_file() -> PathBuf {
@@ -2093,6 +2361,12 @@ pub struct RemoteVersionInfo {
     #[serde(default)]
     pub changelog: String,
     #[serde(default)]
+    pub installer_url: String,
+    #[serde(default)]
+    pub installer_file_name: String,
+    #[serde(default)]
+    pub installer_sha256: String,
+    #[serde(default)]
     #[allow(dead_code)]
     pub force: bool,
 }
@@ -2209,7 +2483,19 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
 }
 
 pub fn download_and_apply_update(info: &RemoteVersionInfo) -> Result<String, String> {
-    if info.download_url.trim().is_empty() {
+    let installed = is_installed_mode();
+    let use_installer = installed && !info.installer_url.trim().is_empty();
+    let dl_url = if use_installer {
+        info.installer_url.trim()
+    } else {
+        info.download_url.trim()
+    };
+    let expected_sha = if use_installer {
+        info.installer_sha256.trim()
+    } else {
+        info.sha256.trim()
+    };
+    if dl_url.is_empty() {
         return Err("新版本下载地址为空".to_string());
     }
     let current_exe =
@@ -2221,7 +2507,16 @@ pub fn download_and_apply_update(info: &RemoteVersionInfo) -> Result<String, Str
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect::<String>();
-    let tmp_exe = temp_dir.join(format!("NetRouteGuard_update_{safe_ver}.exe"));
+    let tmp_name = if use_installer {
+        if !info.installer_file_name.trim().is_empty() {
+            info.installer_file_name.trim().to_string()
+        } else {
+            format!("NetRouteGuard_Setup_v{safe_ver}.exe")
+        }
+    } else {
+        format!("NetRouteGuard_update_{safe_ver}.exe")
+    };
+    let tmp_exe = temp_dir.join(tmp_name);
     if tmp_exe.exists() {
         let _ = fs::remove_file(&tmp_exe);
     }
@@ -2237,7 +2532,7 @@ pub fn download_and_apply_update(info: &RemoteVersionInfo) -> Result<String, Str
             "180",
             "-o",
             &tmp_str,
-            info.download_url.trim(),
+            dl_url,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -2246,7 +2541,7 @@ pub fn download_and_apply_update(info: &RemoteVersionInfo) -> Result<String, Str
         && fs::metadata(&tmp_exe).map(|m| m.len() > 100_000).unwrap_or(false);
 
     if !downloaded {
-        let url_esc = info.download_url.trim().replace('\'', "''");
+        let url_esc = dl_url.replace('\'', "''");
         let dst_esc = tmp_str.replace('\'', "''");
         let ps = format!(
             "Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Uri '{url_esc}' -OutFile '{dst_esc}'"
@@ -2269,12 +2564,40 @@ pub fn download_and_apply_update(info: &RemoteVersionInfo) -> Result<String, Str
         return Err("下载的安装包异常（文件过小）".to_string());
     }
 
-    if !info.sha256.trim().is_empty() {
+    if !expected_sha.is_empty() {
         let actual = compute_file_sha256(&tmp_exe)?;
-        if !actual.eq_ignore_ascii_case(info.sha256.trim()) {
+        if !actual.eq_ignore_ascii_case(expected_sha) {
             let _ = fs::remove_file(&tmp_exe);
             return Err("安装包 SHA256 校验失败，已中止更新".to_string());
         }
+    }
+
+    if use_installer {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
+        let file_w: Vec<u16> = tmp_exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let args_w: Vec<u16> = "/SILENT /CLOSEAPPLICATIONS\0".encode_utf16().collect();
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_w.as_ptr(),
+                file_w.as_ptr(),
+                args_w.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err("启动安装更新器失败（UAC 被取消或权限不足）".to_string());
+        }
+        return Ok(format!("v{} 安装包已校验，即将启动覆盖升级", info.version));
     }
 
     let cur_str = current_exe.to_string_lossy().to_string();
@@ -2342,6 +2665,42 @@ mod tests {
         assert_eq!(normalize_probe_host("*.baidu.com"), "baidu.com");
         assert_eq!(normalize_probe_host("https://github.com/foo"), "github.com");
         assert_eq!(normalize_probe_host(".qq.com"), "qq.com");
+    }
+
+    #[test]
+    fn test_legacy_migration_and_data_dir_override() {
+        let root = std::env::temp_dir().join(format!(
+            "nrg_mig_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let src = root.join("old");
+        let dst = root.join("new");
+        fs::create_dir_all(src.join("backups")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("rules_v3.json"), "{}").unwrap();
+        fs::write(src.join("secrets.dpapi.json"), "{}").unwrap();
+        fs::write(src.join("backups/cloud_cache.enc.json"), "enc").unwrap();
+
+        let copied = migrate_legacy_data_into(&src, &dst, false).unwrap();
+        assert_eq!(copied, 3);
+        assert!(dst.join("rules_v3.json").exists());
+        assert!(dst.join("secrets.dpapi.json").exists());
+        assert!(dst.join("backups/cloud_cache.enc.json").exists());
+        assert!(src.join("rules_v3.json").exists());
+        // Calling again with overwrite=false skips already-present files
+        assert_eq!(migrate_legacy_data_into(&src, &dst, false).unwrap(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_autostart_xml_escapes_special_chars() {
+        let xml = build_autostart_task_xml(r"C:\Program Files\A&B\NetRouteGuard.exe", "--start-hidden");
+        assert!(xml.contains("A&amp;B\\NetRouteGuard.exe"));
+        assert!(xml.contains("<Arguments>--start-hidden</Arguments>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
     }
 
     #[test]

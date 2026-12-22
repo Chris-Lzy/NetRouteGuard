@@ -1,10 +1,14 @@
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    SW_RESTORE,
+    EnumWindows, GetWindowTextW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    SW_SHOW, WM_APP,
 };
+
+pub const WM_APP_NRG_SHOW: u32 = WM_APP + 0x42;
+pub const WM_APP_NRG_FULL_QUIT: u32 = WM_APP + 0x45;
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -29,6 +33,20 @@ impl SingleInstanceGuard {
             Some(Self { handle })
         }
     }
+
+    /// Wait up to `timeout` for a previous instance to exit (used during UAC elevated handoff).
+    pub fn acquire_with_wait(name: &str, timeout: Duration) -> Option<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(g) = Self::acquire(name) {
+                return Some(g);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
 }
 
 impl Drop for SingleInstanceGuard {
@@ -39,40 +57,72 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-unsafe extern "system" fn enum_find_nrg(
-    hwnd: windows_sys::Win32::Foundation::HWND,
+unsafe extern "system" fn enum_find_nrg_main(
+    hwnd: HWND,
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::BOOL {
-    if IsWindowVisible(hwnd) == 0 && IsIconic(hwnd) == 0 {
-        return 1;
-    }
+    // Do NOT filter out hidden windows so tray-hidden NetRouteGuard windows can be woken up!
     let mut buf = [0u16; 256];
     let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
     if len <= 0 {
         return 1;
     }
     let title = String::from_utf16_lossy(&buf[..len as usize]);
-    if title.starts_with("NetRouteGuard") {
-        let out_ptr = lparam as *mut windows_sys::Win32::Foundation::HWND;
+    if title.starts_with("NetRouteGuard") && !title.contains("Tray") {
+        let out_ptr = lparam as *mut HWND;
         *out_ptr = hwnd;
         return 0;
     }
     1
 }
 
-/// Bring the already-running NetRouteGuard window to the foreground.
-pub fn focus_existing_window() {
-    let mut target: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+unsafe extern "system" fn enum_find_nrg_tray(
+    hwnd: HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::BOOL {
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&buf[..len as usize]);
+    if title == "NetRouteGuardTrayMsgWnd" {
+        let out_ptr = lparam as *mut HWND;
+        *out_ptr = hwnd;
+        return 0;
+    }
+    1
+}
+
+/// Find the main NetRouteGuard window handle (even when hidden to tray).
+pub fn find_main_window() -> HWND {
+    let mut target: HWND = std::ptr::null_mut();
     unsafe {
-        EnumWindows(Some(enum_find_nrg), &mut target as *mut _ as isize);
-        if !target.is_null() {
+        EnumWindows(Some(enum_find_nrg_main), &mut target as *mut _ as isize);
+    }
+    target
+}
+
+/// Bring the already-running NetRouteGuard window to the foreground (including from tray).
+pub fn focus_existing_window() {
+    let mut tray_wnd: HWND = std::ptr::null_mut();
+    unsafe {
+        EnumWindows(Some(enum_find_nrg_tray), &mut tray_wnd as *mut _ as isize);
+        if !tray_wnd.is_null() {
+            let _ = PostMessageW(tray_wnd, WM_APP_NRG_SHOW, 0, 0);
+        }
+    }
+    let target = find_main_window();
+    if !target.is_null() {
+        unsafe {
+            ShowWindow(target, SW_SHOW);
             ShowWindow(target, SW_RESTORE);
             SetForegroundWindow(target);
         }
     }
 }
 
-pub const MUTEX_NAME: &str = r"Local\NetRouteGuard_SingleInstance_Mutex_v3";
+pub const MUTEX_NAME: &str = r"Local\NetRouteGuard_SingleInstance_Mutex_v4";
 
 #[cfg(test)]
 mod tests {

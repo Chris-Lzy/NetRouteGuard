@@ -78,6 +78,55 @@ pub struct SyncConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreSettings {
+    #[serde(default = "default_mixed_port")]
+    pub mixed_port: u16,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default = "default_true")]
+    pub ipv6: bool,
+    /// "rule" | "global" | "direct"
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// "mixed" | "system" | "gvisor" | "mips"
+    #[serde(default = "default_tun_stack")]
+    pub tun_stack: String,
+    #[serde(default)]
+    pub custom_core_path: String,
+    #[serde(default)]
+    pub download_mirror_prefix: String,
+    #[serde(default = "default_latency_url")]
+    pub latency_test_url: String,
+    #[serde(default = "default_proxy_bypass")]
+    pub proxy_bypass: String,
+    #[serde(default)]
+    pub proxy_guard: bool,
+    #[serde(default = "default_true")]
+    pub last_system_proxy_enabled: bool,
+    #[serde(default)]
+    pub last_tun_enabled: bool,
+}
+
+impl Default for CoreSettings {
+    fn default() -> Self {
+        Self {
+            mixed_port: default_mixed_port(),
+            allow_lan: false,
+            ipv6: true,
+            mode: default_mode(),
+            tun_stack: default_tun_stack(),
+            custom_core_path: String::new(),
+            download_mirror_prefix: String::new(),
+            latency_test_url: default_latency_url(),
+            proxy_bypass: default_proxy_bypass(),
+            proxy_guard: false,
+            last_system_proxy_enabled: true,
+            last_tun_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigV3 {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -92,9 +141,15 @@ pub struct ConfigV3 {
     #[serde(default = "default_true")]
     pub auto_off_on_exit: bool,
     #[serde(default = "default_true")]
+    pub auto_restart_clash_on_sync: bool,
+    #[serde(default = "default_true")]
+    pub autostart_enabled: bool,
+    #[serde(default = "default_true")]
     pub auto_check_update: bool,
     #[serde(default)]
     pub dark_mode: bool,
+    #[serde(default)]
+    pub core: CoreSettings,
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
@@ -116,6 +171,21 @@ fn default_true() -> bool {
 }
 fn default_schema_version() -> u32 {
     3
+}
+fn default_mixed_port() -> u16 {
+    7892
+}
+fn default_mode() -> String {
+    "rule".to_string()
+}
+fn default_tun_stack() -> String {
+    "mixed".to_string()
+}
+fn default_latency_url() -> String {
+    "https://www.gstatic.com/generate_204".to_string()
+}
+fn default_proxy_bypass() -> String {
+    "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;*.local;<local>".to_string()
 }
 fn default_llm_preset() -> String {
     "mimo".to_string()
@@ -246,8 +316,11 @@ fn migrate_from_v2() -> ConfigV3 {
         sync_all_subs: true,
         auto_direct_lan_and_cn: true,
         auto_off_on_exit: true,
+        auto_restart_clash_on_sync: true,
+        autostart_enabled: true,
         auto_check_update: true,
         dark_mode: v2.dark_mode,
+        core: CoreSettings::default(),
         llm: LlmConfig::default(),
         sync: SyncConfig::default(),
     };
@@ -508,8 +581,11 @@ mod tests {
             sync_all_subs: true,
             auto_direct_lan_and_cn: true,
             auto_off_on_exit: true,
+            auto_restart_clash_on_sync: true,
+            autostart_enabled: true,
             auto_check_update: true,
             dark_mode: false,
+            core: CoreSettings::default(),
             llm: LlmConfig::default(),
             sync: SyncConfig::default(),
         };
